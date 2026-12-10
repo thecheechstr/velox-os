@@ -241,6 +241,28 @@ UINT64  mm_image_size(void) { return g_img_size; }
 int     mm_hole(void)       { return g_hole; }
 int     mm_text_ro(void)    { return g_text_ro; }
 
+/* Fault-free presence walk of the loaded page tables for one virtual
+ * address: PML4 -> PDPT -> PD (honoring PSE big pages) -> PT. The walk
+ * touches only Velox's own table pages, so it can never fault itself -
+ * that is the point: the exception diagnostics use it to decide
+ * whether the faulting RIP/RSP are safe to read. */
+int mm_va_readable(UINT64 va)
+{
+    UINT64 *tbl = pml4;
+    UINT64  ent;
+
+    for (int shift = 39; shift >= 21; shift -= 9) {
+        ent = tbl[(va >> shift) & 0x1FF];
+        if (!(ent & PTE_P))
+            return 0;
+        if ((shift == 30 || shift == 21) && (ent & 0x80))
+            return 1;                 /* PSE: 1 GiB / 2 MiB page here */
+        tbl = (UINT64 *)(UINTN)(ent & PTE_ADDR_MASK);
+    }
+    ent = tbl[(va >> 12) & 0x1FF];
+    return (ent & PTE_P) ? 1 : 0;
+}
+
 /* Map a physical device range into the high window, uncached and
  * writable (MMIO: PTE.PCD keeps the mapping out of the caches, which
  * matters for register blocks whose contents change under us). Slots

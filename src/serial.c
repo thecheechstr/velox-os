@@ -42,10 +42,14 @@ static inline UINT8 inb(UINT16 port)
 #define LSR_DR   0x01 /* data ready                     */
 #define LCR_DLAB 0x80
 
-#define TX_TIMEOUT 0x400000   /* bounded spin, then give up on the UART */
+#define TX_TIMEOUT 0x4000   /* bounded spin (~16 ms at PIO speed), then
+                             * drop the character: a backpressured far
+                             * end must never wedge the kernel */
 
 static UINT16 g_base;          /* 0 = no UART claimed */
-static int    g_on;
+static int    g_on;            /* 1 = UART claimed and initialized   */
+static int    g_tx_on;         /* 0 = TX muted (RX stays alive!)     */
+static int    g_tx_fails;      /* consecutive putc timeouts          */
 
 static const struct { UINT16 port; const char *name; } g_cands[] = {
     { 0x3F8, "COM1" },
@@ -74,7 +78,7 @@ static void uart_init(UINT16 base)
     outb(base + RTHR, 0x01);          /* DLL: divisor 1  = 115200 baud */
     outb(base + RIER, 0x00);          /* DLH: 0                              */
     outb(base + RLCR, 0x03);          /* 8 data, no parity, 1 stop       */
-    outb(base + RFCR, 0xC7);          /* FIFO on, clear, 14-byte trigger */
+    outb(base + RFCR, 0xC7);          /* FIFO on, clear RX+TX, 4-byte trigger */
     outb(base + RMCR, 0x0B);          /* DTR | RTS | OUT2               */
     outb(base + RIER, 0x00);
     /* drop any byte the firmware left in the FIFO */
@@ -89,11 +93,14 @@ int serial_init(void)
             g_base = g_cands[i].port;
             uart_init(g_base);
             g_on = 1;
+            g_tx_on = 1;
+            g_tx_fails = 0;
             return 1;
         }
     }
     g_base = 0;
     g_on = 0;
+    g_tx_on = 0;
     return 0;
 }
 
@@ -109,23 +116,47 @@ const char *serial_port(void)
     return "uart";
 }
 
-void serial_putc(char c)
+/* Write one character; returns 1 when sent, 0 when dropped (the far
+ * end is backpressured). The spin is bounded, and a stalled write
+ * must never wedge the kernel: serial_write() aborts the rest of a
+ * string on the first drop, so one stuck character costs one spin,
+ * not one per character. */
+int serial_putc(char c)
 {
-    if (!g_on)
-        return;
+    if (!g_on || !g_tx_on)
+        return 0;
     for (UINT32 t = TX_TIMEOUT; t; t--) {
         if (inb(g_base + RLSR) & LSR_THRE) {
             outb(g_base + RTHR, (UINT8)c);
-            return;
+            g_tx_fails = 0;
+            return 1;
         }
     }
-    g_on = 0;                 /* UART wedged: stop writing, never hang */
+    /* THRE never came up: the far end is backpressured (its socket is
+     * full) or the UART is wedged. Drop the character - never spin
+     * forever - and after a few consecutive failures mute TX only:
+     * a stuck output must never take the keyboard (RX) down with it.
+     * serial_tx_revive() re-enables TX once the far end drains. */
+    if (++g_tx_fails >= 8)
+        g_tx_on = 0;
+    return 0;
+}
+
+/* Poll the transmitter once per input pass: when TX was muted, bring
+ * it back as soon as the UART accepts again (self-healing). */
+void serial_tx_revive(void)
+{
+    if (g_on && !g_tx_on && (inb(g_base + RLSR) & LSR_THRE))
+        g_tx_on = 1;
 }
 
 void serial_write(const char *s)
 {
-    while (*s)
-        serial_putc(*s++);
+    while (*s) {
+        if (!serial_putc(*s))
+            break;              /* stalled: drop the rest, don't crawl */
+        s++;
+    }
 }
 
 int serial_getc(void)

@@ -32,3 +32,4 @@ UINT64  mm_image_size(void);
 UINT64  mm_map_mmio(UINT64 phys, UINT64 size);
 int     mm_hole(void);             /* 2 if firmware left low 2 MiB unmapped, else 0 (mapped) */
 int     mm_text_ro(void);          /* 1 if text mapped read-only in high */
+int     mm_va_readable(UINT64 va); /* fault-free page-table presence walk */

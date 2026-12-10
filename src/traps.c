@@ -31,6 +31,7 @@
 #include "printf.h"
 #include "panic.h"
 #include "string.h"
+#include "mm.h"
 
 /* ---- port I/O ---- */
 static inline void outb(UINT16 port, UINT8 val)
@@ -180,7 +181,12 @@ void traps_exc_c(exc_frame_t *f)
 
     if (g_in_exc) {
         /* nested fault (or a fault inside the fault handler): nothing
-         * left to diagnose, just park the machine */
+         * left to diagnose - but say so before parking. The last words
+         * must never depend on memory we cannot trust, so print only
+         * register values, then stop the machine. */
+        cprintf_attr(ATTR_ERR,
+            "\n  nested exception (vector %u) during diagnostics - parking\n",
+            vec);
         __asm__ volatile ("cli");
         for (;;)
             __asm__ volatile ("hlt");
@@ -194,18 +200,31 @@ void traps_exc_c(exc_frame_t *f)
                  (unsigned long long)f->err, (unsigned long long)f->rip);
     {
         /* raw bytes at the faulting RIP: proves what the CPU actually
-         * saw there (catches frame-layout bugs and loader surprises) */
+         * saw there (catches frame-layout bugs and loader surprises) -
+         * but only when the RIP resolves: a wild pointer (#GP from a
+         * bad call, rip = deadbeef...) would fault the dump itself and
+         * park the machine nested, losing the whole diagnostic */
         const UINT8 *p = (const UINT8 *)(UINTN)f->rip;
         cprintf_attr(ATTR_ERR, "  code ");
-        for (int i = -16; i < 12; i++)
-            cprintf("%02x ", (UINT32)p[i]);
+        if (mm_va_readable((UINT64)(UINTN)f->rip - 16) &&
+            mm_va_readable((UINT64)(UINTN)f->rip + 11)) {
+            for (int i = -16; i < 12; i++)
+                cprintf("%02x ", (UINT32)p[i]);
+        } else {
+            cprintf("<rip not mapped> ");
+        }
         cprintf("\n");
         /* stack words at RSP: tells us whose context we faulted in */
         {
             const UINT64 *sp = (const UINT64 *)(UINTN)f->rsp;
             cprintf_attr(ATTR_ERR, "  stack ");
-            for (int i = 0; i < 6; i++)
-                cprintf("%016llx ", (unsigned long long)sp[i]);
+            if (mm_va_readable((UINT64)(UINTN)f->rsp) &&
+                mm_va_readable((UINT64)(UINTN)f->rsp + 47)) {
+                for (int i = 0; i < 6; i++)
+                    cprintf("%016llx ", (unsigned long long)sp[i]);
+            } else {
+                cprintf("<rsp not mapped>");
+            }
             cprintf("\n");
         }
     }

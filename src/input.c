@@ -126,6 +126,7 @@ static int seq_feed(int c)
  * type into the shell exactly like the keyboard */
 static void serial_poll(void)
 {
+    serial_tx_revive();          /* TX mute is self-healing, not final */
     for (;;) {
         int c = serial_getc();
         if (c < 0)

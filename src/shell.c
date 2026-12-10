@@ -753,6 +753,7 @@ void shell_loop(void)
 {
     for (;;) {
         int k;
+        int sync_dirty = 0;
 
         input_poll();
         while ((k = input_get()) >= 0) {
@@ -761,6 +762,7 @@ void shell_loop(void)
                  * normal shell: after a recall the cursor sits at
                  * the end, so characters append to the command */
                 line_insert((char)k);
+                sync_dirty = 1;
             } else if (k == KEY_ENTER) {
                 char cmd[LINE_MAX_CMD + 1];
 
@@ -772,6 +774,11 @@ void shell_loop(void)
                                         * always land back on the new line,
                                         * or the next up-arrow skips a slot */
 
+                /* mirror the finished line before ending it: with the
+                 * coalesced sync below, the batch's echo may not have
+                 * gone out yet */
+                if (sync_dirty)
+                    line_serial_sync();
                 if (serial_present())
                     serial_write("\r\n");      /* end the echoed input line */
                 console_newline();
@@ -785,37 +792,55 @@ void shell_loop(void)
                 continue;
             } else if (k == KEY_BS) {
                 line_bs();
+                sync_dirty = 1;
             } else if (k == KEY_DEL) {
                 line_del();
+                sync_dirty = 1;
             } else if (k == KEY_LEFT) {
                 if (line_pos)
                     line_pos--;
+                sync_dirty = 1;
             } else if (k == KEY_RIGHT) {
                 if (line_pos < line_len)
                     line_pos++;
+                sync_dirty = 1;
             } else if (k == KEY_HOME) {
                 line_pos = 0;
+                sync_dirty = 1;
             } else if (k == KEY_END) {
                 line_pos = line_len;
+                sync_dirty = 1;
             } else if (k == KEY_UP) {
                 if (hist_sel == 0) {
                     velox_memcpy(hist_saved, line, line_len + 1);
                 }
                 hist_recall(hist_sel + 1);
+                sync_dirty = 1;
             } else if (k == KEY_DOWN) {
-                if (hist_sel > 0)
+                if (hist_sel > 0) {
                     hist_recall(hist_sel - 1);
+                    sync_dirty = 1;
+                }
             } else if (k == KEY_TAB) {
                 try_complete();
+                sync_dirty = 1;
             } else if (k == KEY_ESC) {
                 line_len = line_pos = 0;
                 line[0] = '\0';
                 hist_sel = 0;
+                sync_dirty = 1;
             } else {
                 continue;
             }
-            line_redraw();
-            line_serial_sync();
+            line_redraw();      /* gfx redraw per key: cheap, no flow control */
         }
+        /* One serial mirror per batch of keys, not per key: a terminal
+         * only needs the final state, and per-key mirroring (each sync
+         * costs O(line length)) floods the UART under burst input -
+         * that flood backpressures the far end and can stall the
+         * transmitter for good. Single-key typing still syncs per key,
+         * so the terminal experience is unchanged. */
+        if (sync_dirty)
+            line_serial_sync();
     }
 }
