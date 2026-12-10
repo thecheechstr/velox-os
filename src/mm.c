@@ -28,6 +28,7 @@
 /* ---- page table entry bits (x86-64) ---- */
 #define PTE_P        0x001ULL   /* present */
 #define PTE_W        0x002ULL   /* writable */
+#define PTE_PCD      0x010ULL   /* page cache disable: device MMIO */
 #define PTE_ADDR_MASK (((1ULL << 52) - 1) & ~0xFFFULL)   /* bits 51:12 */
 #define PDE_PSE      0x080ULL   /* 2 MiB / 1 GiB large page */
 
@@ -62,6 +63,9 @@ static UINT64 ipt_hi[4][512] __attribute__((aligned(4096)));
 static volatile UINT64 g_cr3;
 static UINT64 g_high, g_delta, g_img_base, g_img_size;
 static int    g_hole, g_text_ro;
+/* first free 4 KiB slot in the high window (image occupies slots
+ * 0..g_img_size/4096-1); mm_map_mmio hands out slots from here up */
+static UINT64 g_hi_slot;
 
 extern void mm_after_switch(void);   /* in main.c: rest of bring-up */
 extern EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st);
@@ -164,6 +168,7 @@ void mm_init(void)
         g_img_size = *(const UINT32 *)(opt + 0x38);
     }
     g_img_size = (g_img_size + 4095) & ~0xFFFULL;
+    g_hi_slot  = g_img_size / 4096;    /* image owns slots [0, g_hi_slot) */
 
     /* copy the firmware's PML4 verbatim */
     velox_memcpy(pml4, (const void *)cr3, 4096);
@@ -213,7 +218,12 @@ void mm_init(void)
     g_text_ro = map_image_high(hi, img, g_img_size, secs, nsecs);
 
     pml4[hi_idx]  = (UINT64)(UINTN)pdpt_hi | PTE_P | PTE_W;
-    pdpt_hi[0]    = (UINT64)(UINTN)pd_hi   | PTE_P | PTE_W;
+    /* PDPT index inside the window: bits 30..38 of the base. Zero for
+     * the 512-GiB-aligned candidates, but 508 for 0xFFFFFFFF00000000 -
+     * there those bits are sign extension, not zero, so wiring only
+     * pdpt_hi[0] leaves the window unreachable (caught by a 4-deep
+     * chain: #PF instruction-fetch at the window's first code page). */
+    pdpt_hi[(hi >> 30) & 0x1FF] = (UINT64)(UINTN)pd_hi | PTE_P | PTE_W;
     for (int pt = 0; pt < 4; pt++)
         pd_hi[pt] = (UINT64)(UINTN)ipt_hi[pt] | PTE_P | PTE_W;
 
@@ -230,3 +240,30 @@ UINT64  mm_image_base(void) { return g_img_base; }
 UINT64  mm_image_size(void) { return g_img_size; }
 int     mm_hole(void)       { return g_hole; }
 int     mm_text_ro(void)    { return g_text_ro; }
+
+/* Map a physical device range into the high window, uncached and
+ * writable (MMIO: PTE.PCD keeps the mapping out of the caches, which
+ * matters for register blocks whose contents change under us). Slots
+ * are never reused, so no stale TLB entry can exist for them; the
+ * invlpg is belt-and-braces for slots a previous mapping may have
+ * touched (it cannot - g_hi_slot only moves forward). */
+UINT64 mm_map_mmio(UINT64 phys, UINT64 size)
+{
+    UINT64 npages = (size + 4095) / 4096;
+    UINT64 slot0  = g_hi_slot;
+    UINT64 va;
+
+    if (slot0 + npages > HI_MAX_PAGES)
+        panic("mm: high window exhausted mapping MMIO");
+
+    for (UINT64 i = 0; i < npages; i++) {
+        UINT64 slot = slot0 + i;
+        ipt_hi[slot >> 9][slot & 511] =
+            (phys + i * 4096) | PTE_P | PTE_W | PTE_PCD;
+        UINT64 va = g_high + slot * 4096;
+        __asm__ volatile ("invlpg (%0)" :: "r" (va) : "memory");
+    }
+    g_hi_slot += npages;
+    va = g_high + slot0 * 4096;
+    return va;
+}

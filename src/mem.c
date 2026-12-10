@@ -197,7 +197,7 @@ void mem_free_page(UINT64 vaddr)
 
     if (idx >= PMM_MAX_PAGES)
         panic("mem_free_page: address outside managed window");
-    if (bit_test(idx))
+    if (!bit_test(idx))
         panic("mem_free_page: double free of page 0x%016llx",
               (unsigned long long)vaddr);
     bit_set(idx, 0);
@@ -208,6 +208,8 @@ UINT64 mem_total_ram(void)    { return total_ram_bytes; }
 UINT64 mem_managed_bytes(void){ return managed_pages * PAGE_SIZE; }
 UINT64 mem_free_pages(void)   { return free_pages; }
 UINT64 mem_used_pages(void)   { return managed_pages - free_pages; }
+
+UINT64 mem_phys_of(UINT64 vaddr) { return phys_of(vaddr); }
 
 UINTN mem_region_count(void) { return nregions; }
 

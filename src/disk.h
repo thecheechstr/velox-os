@@ -1,0 +1,46 @@
+#pragma once
+#include "uefi.h"
+
+/*
+ * Disk registry (v0.6): one entry per usable AHCI disk, each with its
+ * partition table scanned (GPT first, else MBR) and every partition
+ * probed for FAT (16/32). The first FAT partition becomes the default
+ * volume for `ls`/`cat` until volume selection lands.
+ */
+
+#define DISK_MAX_PARTS 8
+
+typedef struct {
+    UINT64 start_lba;
+    UINT64 n_sectors;
+    UINT8  type;          /* MBR type byte; 0 for GPT entries */
+    int    gpt;
+    char   label[64];     /* GPT name (ASCII), "" otherwise */
+    int    fat;           /* 0 = none/unsupported, 16, 32 */
+} disk_part_t;
+
+typedef struct {
+    int         ahci_idx;
+    char        model[41];
+    UINT64      sectors;  /* 0 = unknown */
+    int         gpt;
+    int         usable;
+    int         nparts;
+    disk_part_t parts[DISK_MAX_PARTS];
+} disk_t;
+
+/* Scan once (PCI + AHCI + partitions + FAT probes); returns the number
+ * of usable disks. Repeat calls are free. */
+int   disk_init(void);
+int   disk_count(void);
+disk_t *disk_at(int i);
+
+/* Raw read at absolute LBA; 0 on success */
+int   disk_read(int disk_i, UINT64 lba, UINT32 n, void *buf);
+
+/* Read at partition-relative LBA */
+int   disk_read_part(int disk_i, int part_i, UINT64 rel_lba,
+                     UINT32 n, void *buf);
+
+/* First FAT16/32 partition; fills indices, returns 1 if there is one */
+int   disk_default_fat_part(int *disk_out, int *part_out);

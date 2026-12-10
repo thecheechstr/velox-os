@@ -24,6 +24,7 @@
 #include "time.h"
 #include "uefi.h"
 #include "traps.h"
+#include "printf.h"
 
 static UINT64 tsc_hz_g;
 static UINT64 tsc0;
@@ -57,25 +58,35 @@ static inline UINT8 pit_inb(UINT16 port)
  * on real hardware - a far better reference than a firmware timer. */
 #define PIT_GATE_HZ  1193182ULL
 
+/* bring-up diagnostic: dump the raw PIT-latch values of every
+ * calibration sample to the console. Keep at 0 for shipping. */
+#define TIME_CAL_DEBUG 0
+
 /*
  * Calibrate the TSC against the PIT - no interrupts, no firmware
  * services, exact by construction.
  *
  * traps_init leaves channel 0 running; for the measurement we
- * temporarily reprogram it to divisor 65535, mode 3. The counter then
- * free-runs 65535..0 with a 55 ms period, and - because a reload at 0
- * lands on 65535, exactly what a modulo-65536 countdown would produce -
- * its value sequence is a clean mod-65536 countdown. Two counter latches
- * (command 0x00 to port 0x43) straddling a short spin therefore give the
- * exact number of gate clocks elapsed between them:
+ * temporarily reprogram it to divisor 65535, mode 3, a 55 ms free-run.
+ * Two counter latches (command 0x00 to port 0x43) straddling a short
+ * spin give the number of counter decrements between them - with one
+ * crucial twist: in mode 3 the 8254 decrements the counter register by
+ * *two* on every input clock (that is exactly how one down-counter
+ * emits a 50% square wave), so the latched value advances at twice the
+ * gate rate:
  *
- *     dc = (c1 - c2) mod 65536 = elapsed * PIT_GATE_HZ
- *     TSC_hz = dt / elapsed = PIT_GATE_HZ * dt / dc
+ *     dc = (c1 - c2) mod 65536 = 2 * PIT_GATE_HZ * elapsed
+ *     dt = TSC_hz * elapsed
+ *     =>  TSC_hz = 2 * PIT_GATE_HZ * dt / dc
  *
- * The spin target keeps elapsed far below the 55 ms period for any
- * plausible TSC rate, and every sample is sanity-checked into
- * [50 MHz, 10 GHz]. A dead or absent PIT yields no valid sample and the
- * caller falls through to the firmware-timer path.
+ * Omitting the factor of 2 reads the TSC at exactly half its true rate
+ * (measured on real hardware and under QEMU alike; see the 8254 mode-3
+ * description and QEMU's i8254 pit_get_count, which counts 2*d). The
+ * spin target keeps elapsed far below the 55 ms period for any
+ * plausible TSC rate; every sample is sanity-checked into
+ * [50 MHz, 10 GHz] and the median rejects the occasional latch pair
+ * that straddles a counter reload. A dead or absent PIT yields no
+ * valid sample and the caller falls through to the firmware-timer path.
  */
 static int pit_calibrate(void)
 {
@@ -110,7 +121,11 @@ static int pit_calibrate(void)
         dc = (UINT16)(c1 - c2);           /* the counter counts down */
         if (!dt || !dc)
             continue;
-        h = PIT_GATE_HZ * dt / dc;
+        h = PIT_GATE_HZ * dt * 2 / dc;    /* mode 3 decrements by 2 per clock */
+#if TIME_CAL_DEBUG
+        cprintf("[time] pit sample %d: c1=%u c2=%u dt=%llu dc=%llu -> %llu MHz\n",
+                i, (unsigned)c1, (unsigned)c2, dt, dc, h / 1000000ULL);
+#endif
         if (h < 50000000ULL || h > 10000000000ULL)
             continue;                     /* implausible: skip sample */
         hz[n++] = h;

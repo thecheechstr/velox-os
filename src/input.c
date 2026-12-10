@@ -17,6 +17,7 @@
 #include "input.h"
 #include "uefi.h"
 #include "serial.h"
+#include "time.h"
 
 #define RING_SIZE 256
 #define LOG_SIZE  8
@@ -61,6 +62,66 @@ static void push(UINT16 v)
     head = nh;
 }
 
+/* A serial terminal sends arrows/home/end as escape sequences
+ * (ESC [ A, or ESC O A in application cursor mode), not as UEFI scan
+ * codes, so they must be assembled here. The ESC is HELD (nothing is
+ * pushed) until the next byte resolves it: a real UART delivers the
+ * sequence's bytes ~87 us apart at 115200, but the shell's own output
+ * can delay the next poll past that, so a sequence may arrive split
+ * across batches - holding keeps the whole thing intact. If no
+ * continuation byte shows up within ESC_FLUSH_US the ESC was pressed
+ * by itself and is delivered as KEY_ESC (clears the line). An unknown
+ * sequence is a no-op: nothing was ever pushed, so nothing to retract. */
+#define ESC_FLUSH_US 10000
+
+static int    esc_state;     /* 0 none, 1 ESC, 2 ESC [, 3 ESC O */
+static UINT64 esc_t0;        /* time_us() when the ESC arrived   */
+
+static int seq_key(int c)    /* map a sequence final byte, -1 = none */
+{
+    switch (c) {
+    case 'A': return KEY_UP;
+    case 'B': return KEY_DOWN;
+    case 'C': return KEY_RIGHT;
+    case 'D': return KEY_LEFT;
+    case 'H': return KEY_HOME;
+    case 'F': return KEY_END;
+    default:  return -1;
+    }
+}
+
+/* feed one byte to the sequence machine; 1 = consumed, 0 = the ESC
+ * was lone (caller pushes KEY_ESC, then processes c as a fresh byte) */
+static int seq_feed(int c)
+{
+    int v;
+
+    if (esc_state == 1) {
+        if (c == '[') { esc_state = 2; return 1; }
+        if (c == 'O') { esc_state = 3; return 1; }
+        return 0;                     /* lone ESC: caller delivers it */
+    }
+    if (esc_state == 2) {
+        if (c >= 0x40 && c <= 0x7E) { /* CSI final byte */
+            v = seq_key(c);
+            if (v >= 0)
+                push((UINT16)v);
+            esc_state = 0;
+            return 1;
+        }
+        if (c >= 0x20 && c <= 0x3F)
+            return 1;                 /* parameter/intermediate byte */
+        esc_state = 0;
+        return 1;                     /* junk: swallow the sequence */
+    }
+    /* esc_state == 3: ESC O takes exactly one final byte (SS3) */
+    v = seq_key(c);
+    if (v >= 0)
+        push((UINT16)v);
+    esc_state = 0;
+    return 1;
+}
+
 /* drain the UART RX FIFO into the same ring, so a serial terminal can
  * type into the shell exactly like the keyboard */
 static void serial_poll(void)
@@ -69,14 +130,31 @@ static void serial_poll(void)
         int c = serial_getc();
         if (c < 0)
             break;
+        if (esc_state && seq_feed(c))
+            continue;
+        if (esc_state) {              /* lone ESC: deliver, then this byte */
+            esc_state = 0;
+            push(KEY_ESC);
+        }
+        if (c == 0x1B) {
+            esc_state = 1;
+            esc_t0 = time_us();
+            continue;
+        }
         UINT16 v = 0;
         if (c == '\r' || c == '\n')      v = KEY_ENTER;
         else if (c == 0x7F || c == 0x08) v = KEY_BS;
         else if (c == 0x09)              v = KEY_TAB;
-        else if (c == 0x1B)              v = KEY_ESC;
         else if (c >= 0x20 && c < 0x7F)  v = (UINT16)c;
         if (v)
             push(v);
+    }
+    /* flush a held ESC that nothing followed (a real lone press);
+     * a stalled partial sequence is dropped */
+    if (esc_state && time_us() - esc_t0 > ESC_FLUSH_US) {
+        if (esc_state == 1)
+            push(KEY_ESC);
+        esc_state = 0;
     }
 }
 

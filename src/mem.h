@@ -13,6 +13,11 @@ UINT64  mem_alloc_page(void);              /* panics if exhausted */
 UINT64  mem_alloc_pages(UINT64 npages);    /* contiguous; panics if unavailable */
 void    mem_free_page(UINT64 vaddr);
 
+/* Physical address behind a kernel VA (region table; identity
+ * fallback). DMA descriptors need this: the HBA sees physical
+ * addresses, we hold virtual ones. */
+UINT64  mem_phys_of(UINT64 vaddr);
+
 UINTN   mem_region_count(void);
 void    mem_region(UINTN i, UINT64 *phys, UINT64 *virt, UINT64 *npages);
 

@@ -15,7 +15,8 @@ LDFLAGS := /nologo /nodefaultlib /entry:efi_main \
            /subsystem:EFI_APPLICATION /out:velox.efi
 
 SRC := main.c string.c printf.c panic.c cpu.c mem.c kmalloc.c \
-       time.c console.c txtcon.c gfx.c edid.c serial.c input.c shell.c traps.c mm.c xfer.c
+       time.c console.c txtcon.c gfx.c edid.c serial.c input.c shell.c traps.c mm.c xfer.c \
+       pci.c ahci.c disk.c fat.c
 OBJ := $(SRC:.c=.o) stubs.o
 
 all: velox.efi

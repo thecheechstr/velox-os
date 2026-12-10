@@ -19,6 +19,9 @@
 #include "mm.h"
 #include "uefi.h"
 #include "xfer.h"
+#include "disk.h"
+#include "fat.h"
+#include "ahci.h"
 
 #define LINE_MAX_CMD 200
 #define HIST_MAX     16
@@ -109,13 +112,30 @@ static void line_redraw(void)
     console_input_set(line, line_len, line_pos, 1);
 }
 
+/* Mirror the input line to a serial terminal. Recall, completion and
+ * cursor moves produce no per-character echo, so redraw the whole
+ * line: carriage return, erase to end of line, rewrite the text, then
+ * step the cursor back to line_pos with backspaces (plain ANSI -
+ * every terminal understands it). */
+static void line_serial_sync(void)
+{
+    if (!serial_present())
+        return;
+    line[line_len] = '\0';
+    serial_write("\r\033[K");
+    if (line_len)
+        serial_write(line);
+    for (UINTN i = line_len - line_pos; i > 0; i--)
+        serial_putc('\b');
+}
+
 /* ------------------------------------------------------------------ */
 /* commands                                                            */
 /* ------------------------------------------------------------------ */
 static const char *cmd_names[] = {
     "help", "about", "mem", "map", "uptime", "time", "clear", "echo",
     "bench", "keys", "traps", "mm", "fault", "gfxmode", "gopscan",
-    "flash", "reset", "halt",
+    "disk", "ls", "cat", "flash", "flashdisk", "reset", "halt",
 };
 #define NCMDS ((int)(sizeof(cmd_names) / sizeof(cmd_names[0])))
 
@@ -132,7 +152,11 @@ static void cmd_help(void)
     cprintf("  echo <text>     print text\n");
     cprintf("  gfxmode [n]     list GOP modes / switch to mode n\n");
     cprintf("  gopscan         list handles exposing GOP\n");
+    cprintf("  disk            disks, partitions and FAT volumes\n");
+    cprintf("  ls [path]       list a directory of the first FAT volume\n");
+    cprintf("  cat <path>      print a file from the first FAT volume\n");
     cprintf("  flash           receive an image over serial and run it\n");
+    cprintf("  flashdisk       receive, write to the boot ESP, then run\n");
     cprintf("  bench           memory and ALU throughput test\n");
     cprintf("  keys            show last raw key codes (scan/unicode)\n");
     cprintf("  traps           IDT/GDT ownership and PIT tick status\n");
@@ -166,7 +190,7 @@ static void cmd_about(void)
     cpu_feature_string(feats, sizeof(feats));
     utf16asc(fw, sizeof(fw), gST->FirmwareVendor);
 
-    cprintf_attr(ATTR_SYS, "Velox OS 0.5 (UEFI x86-64)\n");
+    cprintf_attr(ATTR_SYS, "Velox OS 0.6 (UEFI x86-64)\n");
     cprintf("  firmware  %s (rev %08x)\n", fw, gST->FirmwareRevision);
     cprintf("  cpu       %s\n", g_cpu.brand[0] ? g_cpu.brand : "(unknown)");
     cprintf("  vendor    %s\n", g_cpu.vendor);
@@ -471,6 +495,150 @@ static void cmd_bench(void)
             (unsigned long long)ms);
 }
 
+/* ---- v0.6: storage ---- */
+
+static void cmd_disk(void)
+{
+    int n = disk_init();
+
+    if (!n) {
+        cprintf_attr(ATTR_SYS, "no AHCI disks found\n");
+        ahci_diag();
+        return;
+    }
+    cprintf_attr(ATTR_SYS, "disks: %d\n", n);
+    for (int i = 0; i < n; i++) {
+        disk_t *d = disk_at(i);
+
+        cprintf("[%d] %.40s  %llu sectors  %s\n", i, d->model,
+                (unsigned long long)d->sectors,
+                d->gpt ? "GPT" : "MBR");
+        for (int p = 0; p < d->nparts; p++) {
+            const disk_part_t *pt = &d->parts[p];
+            const char *fs = pt->fat == 32 ? "FAT32" :
+                             pt->fat == 16 ? "FAT16" : "-";
+            cprintf("    %d: %llu +%llu  type 0x%02x  %-5s", p,
+                    (unsigned long long)pt->start_lba,
+                    (unsigned long long)pt->n_sectors, pt->type, fs);
+            if (pt->label[0])
+                cprintf("  \"%s\"", pt->label);
+            cprintf("\n");
+        }
+        if (!d->nparts)
+            cprintf("    (no partitions)\n");
+    }
+}
+
+/* shared prologue for ls/cat: init, find the default FAT volume,
+ * mount it. Returns 1 with v filled; prints the reason otherwise. */
+static int vol_open(fat_vol_t *v, int *di, int *pi)
+{
+    disk_init();
+    if (!disk_default_fat_part(di, pi)) {
+        cprintf_attr(ATTR_SYS, "no FAT16/32 volume found (see 'disk')\n");
+        return 0;
+    }
+    if (fat_mount(*di, *pi, v) != 0) {
+        cprintf_attr(ATTR_SYS, "cannot mount disk%d part%d\n", *di, *pi);
+        return 0;
+    }
+    return 1;
+}
+
+static void cmd_ls(const char *path)
+{
+    fat_vol_t v;
+    int di, pi;
+
+    if (!vol_open(&v, &di, &pi))
+        return;
+
+    /* static: a 64-entry array would blow the stack frame (and drag
+     * in __chkstk); the shell is single-threaded and never reentrant */
+    static fat_ent_t ents[64];
+    int overflow = 0;
+    int n = fat_ls(&v, (path && *path) ? path : "/", ents, 64, &overflow);
+
+    if (n < 0) {
+        cprintf("ls: cannot list '%s'\n", path ? path : "/");
+        fat_unmount(&v);
+        return;
+    }
+    cprintf_attr(ATTR_SYS, "%s  (disk%d part%d, FAT%d)\n",
+                 (path && *path) ? path : "/", di, pi, v.bits);
+    for (int i = 0; i < n; i++) {
+        if (ents[i].is_dir)
+            cprintf("  %-32.32s  <DIR>\n", ents[i].name);
+        else
+            cprintf("  %-32.32s  %10llu\n", ents[i].name,
+                    (unsigned long long)ents[i].size);
+    }
+    if (overflow)
+        cprintf("  ... (more entries, list truncated)\n");
+    fat_unmount(&v);
+}
+
+#define CAT_CAP (1024 * 1024)     /* 1 MiB: serial-safe upper bound */
+
+static void cmd_cat(const char *path)
+{
+    fat_vol_t v;
+    int di, pi;
+
+    if (!path || !*path) {
+        cprintf("usage: cat <path>\n");
+        return;
+    }
+    if (!vol_open(&v, &di, &pi))
+        return;
+
+    fat_file_t f;
+    if (fat_open(&v, path, &f) != 0) {
+        cprintf("cat: '%s': not found\n", path);
+        fat_unmount(&v);
+        return;
+    }
+    cprintf_attr(ATTR_SYS, "%s  (%llu bytes)\n", path,
+                 (unsigned long long)f.ent.size);
+
+    /* DMA bounce buffer: physically contiguous, identity-mapped */
+    UINT8 *buf = (UINT8 *)(UINTN)mem_alloc_pages(32);   /* 128 KiB */
+    UINT64 total = 0;
+    int truncated = 0;
+
+    for (;;) {
+        UINT32 got = 0;
+        int rc = fat_read(&v, &f, buf, 32 * 4096, &got);
+        if (rc != 0) {
+            cprintf("cat: read error (cluster too large for buffer?)\n");
+            break;
+        }
+        if (!got)
+            break;                              /* EOF */
+        if (total + got > CAT_CAP) {
+            got = (UINT32)(CAT_CAP - total);
+            truncated = 1;
+        }
+        /* serial/console-safe: keep printable ASCII and newlines.
+         * unsigned comparison - a signed char would let every byte
+         * >= 0x80 through (they are negative, never > 0x7E) */
+        for (UINT32 i = 0; i < got; i++) {
+            unsigned char c = (unsigned char)buf[i];
+            if (c != '\n' && (c < 0x20 || c > 0x7E))
+                buf[i] = '.';
+        }
+        buf[got] = '\0';
+        console_puts_attr(0, (char *)buf);
+        total += got;
+        if (truncated)
+            break;
+    }
+    if (truncated)
+        cprintf("\n[cat: stopped at %d KiB]\n", CAT_CAP / 1024);
+    mem_free_page((UINT64)(UINTN)buf);
+    fat_unmount(&v);
+}
+
 static void cmd_reset(void)
 {
     cprintf_attr(ATTR_SYS, "resetting...\n");
@@ -529,7 +697,11 @@ static void run_command(char *cmd)
     else if (!velox_strcmp(cmd, "fault"))  cmd_fault(arg);
     else if (!velox_strcmp(cmd, "gfxmode")) cmd_gfxmode(arg);
     else if (!velox_strcmp(cmd, "gopscan")) cmd_gopscan();
+    else if (!velox_strcmp(cmd, "disk"))   cmd_disk();
+    else if (!velox_strcmp(cmd, "ls"))     cmd_ls(arg);
+    else if (!velox_strcmp(cmd, "cat"))    cmd_cat(arg);
     else if (!velox_strcmp(cmd, "flash"))   xfer_flash();
+    else if (!velox_strcmp(cmd, "flashdisk")) xfer_flashdisk();
     else if (!velox_strcmp(cmd, "reset") || !velox_strcmp(cmd, "reboot"))
         cmd_reset();
     else if (!velox_strcmp(cmd, "halt"))   cmd_halt();
@@ -568,7 +740,7 @@ static void try_complete(void)
 void shell_init(void)
 {
     cprintf_attr(ATTR_SYS,
-        "Velox OS 0.5 - UEFI x86-64 kernel\n"
+        "Velox OS 0.6 - UEFI x86-64 kernel\n"
         "Type 'help' for commands.\n\n");
     line_len = line_pos = 0;
     hist_count = 0;
@@ -585,15 +757,10 @@ void shell_loop(void)
         input_poll();
         while ((k = input_get()) >= 0) {
             if (k >= 32 && k < 127) {
-                if (hist_sel) {
-                    /* typing while browsing history starts a new line */
-                    hist_sel = 0;
-                    line_len = line_pos = 0;
-                    line[0] = '\0';
-                }
+                /* typing edits the recalled line in place, like a
+                 * normal shell: after a recall the cursor sits at
+                 * the end, so characters append to the command */
                 line_insert((char)k);
-                if (serial_present())
-                    serial_putc((char)k);      /* echo to a serial terminal */
             } else if (k == KEY_ENTER) {
                 char cmd[LINE_MAX_CMD + 1];
 
@@ -601,6 +768,9 @@ void shell_loop(void)
                 velox_memcpy(cmd, line, line_len + 1);
                 hist_push(cmd);
                 hist_saved[0] = '\0';
+                hist_sel = 0;          /* hist_push may skip (dup/empty):
+                                        * always land back on the new line,
+                                        * or the next up-arrow skips a slot */
 
                 if (serial_present())
                     serial_write("\r\n");      /* end the echoed input line */
@@ -615,8 +785,6 @@ void shell_loop(void)
                 continue;
             } else if (k == KEY_BS) {
                 line_bs();
-                if (serial_present())
-                    serial_write("\b \b");     /* erase echoed char */
             } else if (k == KEY_DEL) {
                 line_del();
             } else if (k == KEY_LEFT) {
@@ -647,6 +815,7 @@ void shell_loop(void)
                 continue;
             }
             line_redraw();
+            line_serial_sync();
         }
     }
 }

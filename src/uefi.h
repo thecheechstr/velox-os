@@ -48,7 +48,13 @@ typedef void     *EFI_EVENT;
 #define EFI_BUFFER_TOO_SMALL    ((EFI_STATUS)0x8000000000000005ULL)
 #define EFI_NOT_READY           ((EFI_STATUS)0x8000000000000006ULL)
 #define EFI_DEVICE_ERROR        ((EFI_STATUS)0x8000000000000007ULL)
+#define EFI_WRITE_PROTECTED     ((EFI_STATUS)0x8000000000000008ULL)
 #define EFI_OUT_OF_RESOURCES    ((EFI_STATUS)0x8000000000000009ULL)
+#define EFI_VOLUME_CORRUPTED    ((EFI_STATUS)0x800000000000000AULL)
+#define EFI_VOLUME_FULL         ((EFI_STATUS)0x800000000000000BULL)
+#define EFI_NO_MEDIA            ((EFI_STATUS)0x800000000000000CULL)
+#define EFI_NOT_FOUND           ((EFI_STATUS)0x800000000000000EULL)
+#define EFI_ACCESS_DENIED       ((EFI_STATUS)0x800000000000000FULL)
 
 /* event / TPL constants */
 #define EVT_TIMER               0x80000000u
@@ -212,6 +218,63 @@ typedef struct {
 
 typedef EFI_STATUS (*EFI_HANDLE_PROTOCOL)(void *handle, EFI_GUID *protocol,
                                           void **interface);
+
+/* ------------------------------------------------------------------ */
+/* Simple File System - used by `flashdisk` to write a received image  */
+/* back to the ESP so it survives a reboot. Layouts verified against   */
+/* EDK2 MdePkg/Include/Protocol/SimpleFileSystem.h (identical in       */
+/* edk2-stable201903..master; iPXE's copy agrees). Note both structs   */
+/* carry a UINT64 Revision at offset 0, and the file protocol order is */
+/* Open, Close, Delete, Read, Write - not the intuitive guess.         */
+/* ------------------------------------------------------------------ */
+#define EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID \
+    { 0x964e5b22, 0x6459, 0x11d2, \
+      { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
+typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
+
+typedef EFI_STATUS (*EFI_FILE_OPEN)(EFI_FILE_PROTOCOL *, EFI_FILE_PROTOCOL **,
+                                    CHAR16 *, UINT64, UINT64);
+typedef EFI_STATUS (*EFI_FILE_CLOSE)(EFI_FILE_PROTOCOL *);
+typedef EFI_STATUS (*EFI_FILE_DELETE)(EFI_FILE_PROTOCOL *);
+typedef EFI_STATUS (*EFI_FILE_READ)(EFI_FILE_PROTOCOL *, UINTN *, void *);
+typedef EFI_STATUS (*EFI_FILE_WRITE)(EFI_FILE_PROTOCOL *, UINTN *, void *);
+typedef EFI_STATUS (*EFI_FILE_GET_POSITION)(EFI_FILE_PROTOCOL *, UINT64 *);
+typedef EFI_STATUS (*EFI_FILE_SET_POSITION)(EFI_FILE_PROTOCOL *, UINT64);
+typedef EFI_STATUS (*EFI_FILE_GET_INFO)(EFI_FILE_PROTOCOL *, EFI_GUID *,
+                                        UINTN *, void *);
+typedef EFI_STATUS (*EFI_FILE_SET_INFO)(EFI_FILE_PROTOCOL *, EFI_GUID *,
+                                        UINTN, void *);
+typedef EFI_STATUS (*EFI_FILE_FLUSH)(EFI_FILE_PROTOCOL *);
+
+struct _EFI_FILE_PROTOCOL {
+    UINT64                   Revision;       /* 0x00 */
+    EFI_FILE_OPEN            Open;           /* 0x08 */
+    EFI_FILE_CLOSE           Close;          /* 0x10 */
+    EFI_FILE_DELETE          Delete;         /* 0x18 */
+    EFI_FILE_READ            Read;           /* 0x20 */
+    EFI_FILE_WRITE           Write;          /* 0x28 */
+    EFI_FILE_GET_POSITION    GetPosition;    /* 0x30 */
+    EFI_FILE_SET_POSITION    SetPosition;    /* 0x38 */
+    EFI_FILE_GET_INFO        GetInfo;        /* 0x40 */
+    EFI_FILE_SET_INFO        SetInfo;        /* 0x48 */
+    EFI_FILE_FLUSH           Flush;          /* 0x50 */
+    /* OpenEx/ReadEx/WriteEx/FlushEx (UEFI 2.0+) follow; unused */
+};
+
+typedef EFI_STATUS (*EFI_SFS_OPEN_VOLUME)(void *, EFI_FILE_PROTOCOL **);
+
+typedef struct {
+    UINT64              Revision;        /* 0x00 */
+    EFI_SFS_OPEN_VOLUME OpenVolume;      /* 0x08 */
+} EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+
+/* file open modes / attributes (UEFI spec) */
+#define EFI_FILE_MODE_READ      0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE     0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE    0x8000000000000000ULL
+#define EFI_FILE_ATTR_READONLY  0x01ULL
+#define EFI_FILE_ATTR_HIDDEN    0x02ULL
 
 /* ------------------------------------------------------------------ */
 /* Boot services (only the members Velox uses; offsets verified)       */

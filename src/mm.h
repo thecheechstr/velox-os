@@ -25,5 +25,10 @@ UINT64  mm_high_base(void);        /* virtual base of the high window */
 UINT64  mm_high_delta(void);       /* high_virt - identity_virt of image */
 UINT64  mm_image_base(void);
 UINT64  mm_image_size(void);
+
+/* Map a physical device range (MMIO) into the higher-half window,
+ * read/write and uncached (PTE.PCD). Returns the kernel VA. Slots come
+ * off the top of the window after the image; panics if exhausted. */
+UINT64  mm_map_mmio(UINT64 phys, UINT64 size);
 int     mm_hole(void);             /* 2 if firmware left low 2 MiB unmapped, else 0 (mapped) */
 int     mm_text_ro(void);          /* 1 if text mapped read-only in high */
