@@ -1,9 +1,9 @@
 /*
- * Velox OS - disk registry and partition scan (v0.6).
+ * Velox OS - disk registry and partition scan (v0.7).
  *
  * GPT is preferred (LBA 1, "EFI PART"); otherwise the MBR at LBA 0.
  * Every partition gets a FAT mount probe so `ls`/`cat` can pick the
- * first FAT16/32 volume without the user naming it.
+ * first FAT volume (12/16/32) without the user naming it.
  */
 #include "disk.h"
 #include "ahci.h"

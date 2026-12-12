@@ -19,6 +19,18 @@
 #include "serial.h"
 #include "time.h"
 
+static inline void outb(UINT16 port, UINT8 val)
+{
+    __asm__ volatile ("outb %0, %1" :: "a"(val), "d"(port));
+}
+
+static inline UINT8 inb(UINT16 port)
+{
+    UINT8 val;
+    __asm__ volatile ("inb %1, %0" : "=a"(val) : "d"(port));
+    return val;
+}
+
 #define RING_SIZE 256
 #define LOG_SIZE  8
 
@@ -163,6 +175,24 @@ void input_poll(void)
 {
     EFI_INPUT_KEY k;
 
+    /* Any pending PIT tick must never land inside firmware code: the
+     * PIT counter runs (traps_init programmed it) and OVMF's ConIn
+     * re-enables interrupts, so a tick can arrive mid-ReadKeyStroke and
+     * corrupt firmware state (observed under QEMU/OVMF: a wild-pointer
+     * #PF - rip in low VGA memory, cr2 a top-of-space sign-extended
+     * value - seconds to a minute into an otherwise idle shell). cli
+     * alone does not hold the tick out: the firmware's own sti
+     * overrides it. Masking at the PIC does. The mask in effect is
+     * saved first and restored after the loop, so Velox never changes
+     * the firmware's PIC state: this build runs interrupt-free (no
+     * ICW re-init, no sti - see main.c), and restoring a hardcoded
+     * "IRQ0 unmasked" would hand a live tick to a PIC whose vector
+     * base OVMF never set - the tick then arrives as vector 0 and
+     * panics (#DE), which is exactly how this build died 12/12 at
+     * boot, right after the banner, before this save/restore. */
+    UINT8 imr_saved = inb(0x21);
+    outb(0x21, 0xFF);
+
     while (gST->ConIn->ReadKeyStroke(gST->ConIn, &k) == EFI_SUCCESS) {
         UINT16 v = 0;
 
@@ -200,6 +230,8 @@ void input_poll(void)
         if (v)
             push(v);
     }
+
+    outb(0x21, imr_saved);      /* restore the firmware's mask state   */
 
     serial_poll();
 }

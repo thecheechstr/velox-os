@@ -296,6 +296,13 @@ typedef EFI_STATUS (*EFI_LOCATE_HANDLE_BUFFER)(UINT32, EFI_GUID *, void *,
 /* WatchdogTimeout == 0 disables the firmware watchdog (UEFI spec). */
 typedef EFI_STATUS (*EFI_SET_WATCHDOG_TIMER)(UINTN, EFI_STATUS, UINTN,
                                              CHAR16 *);
+
+/* Velox's crash-recovery watchdog period, in seconds. main.c arms the
+ * firmware watchdog with this at boot; the shell loop re-arms it about
+ * once a second (wdog_pet), so a healthy system is never reset while a
+ * hung or triple-faulted one is - by the firmware, after this long -
+ * with no manual power cycle. */
+#define VELOX_WDT_SECS 300
 /* LoadImage from a source buffer (FilePath == NULL) + StartImage: the
  * mechanism behind the serial `flash` hot-load debug aid. */
 typedef EFI_STATUS (*EFI_LOAD_IMAGE)(BOOLEAN, EFI_HANDLE, void *, void *,

@@ -112,6 +112,30 @@ static void line_redraw(void)
     console_input_set(line, line_len, line_pos, 1);
 }
 
+/* line_pos/line_len are plain .bss state. Intermittent memory/read
+ * instability (observed under QEMU/TCG; does not reproduce under KVM)
+ * can corrupt kernel state and these two words are not exempt. The
+ * shell logic itself always maintains line_pos <= line_len, so a
+ * violation means foreign damage: clamp and log, never hang. Left
+ * unchecked, line_pos > line_len underflows the sync loop below into
+ * ~2^64 '\b' emissions, and an oversized line_len smashes the ENTER
+ * branch's cmd buffer. */
+static void line_validate(const char *where)
+{
+    if (line_len > LINE_MAX_CMD) {
+        cprintf_attr(ATTR_ERR, "[shell] DIAG %s: line_len=%llu clamped\n",
+                     where, (unsigned long long)line_len);
+        line_len = LINE_MAX_CMD;
+    }
+    if (line_pos > line_len) {
+        cprintf_attr(ATTR_ERR, "[shell] DIAG %s: line_pos=%llu clamped"
+                     " (was > line_len=%llu)\n",
+                     where, (unsigned long long)line_pos,
+                     (unsigned long long)line_len);
+        line_pos = line_len;
+    }
+}
+
 /* Mirror the input line to a serial terminal. Recall, completion and
  * cursor moves produce no per-character echo, so redraw the whole
  * line: carriage return, erase to end of line, rewrite the text, then
@@ -121,6 +145,7 @@ static void line_serial_sync(void)
 {
     if (!serial_present())
         return;
+    line_validate("sync");
     line[line_len] = '\0';
     serial_write("\r\033[K");
     if (line_len)
@@ -134,8 +159,9 @@ static void line_serial_sync(void)
 /* ------------------------------------------------------------------ */
 static const char *cmd_names[] = {
     "help", "about", "mem", "map", "uptime", "time", "clear", "echo",
-    "bench", "keys", "traps", "mm", "fault", "gfxmode", "gopscan",
-    "disk", "ls", "cat", "flash", "flashdisk", "reset", "halt",
+    "bench", "keys", "traps", "mm", "fault", "gfxmode",
+    "disk", "ls", "cat", "flash", "flashdisk",
+    "reset", "halt",
 };
 #define NCMDS ((int)(sizeof(cmd_names) / sizeof(cmd_names[0])))
 
@@ -151,10 +177,9 @@ static void cmd_help(void)
     cprintf("  clear           clear the output window\n");
     cprintf("  echo <text>     print text\n");
     cprintf("  gfxmode [n]     list GOP modes / switch to mode n\n");
-    cprintf("  gopscan         list handles exposing GOP\n");
     cprintf("  disk            disks, partitions and FAT volumes\n");
-    cprintf("  ls [path]       list a directory of the first FAT volume\n");
-    cprintf("  cat <path>      print a file from the first FAT volume\n");
+    cprintf("  ls [d:p] [path] list a directory (d:p = disk:part)\n");
+    cprintf("  cat [d:p] <path> print a file (d:p = disk:part)\n");
     cprintf("  flash           receive an image over serial and run it\n");
     cprintf("  flashdisk       receive, write to the boot ESP, then run\n");
     cprintf("  bench           memory and ALU throughput test\n");
@@ -190,7 +215,7 @@ static void cmd_about(void)
     cpu_feature_string(feats, sizeof(feats));
     utf16asc(fw, sizeof(fw), gST->FirmwareVendor);
 
-    cprintf_attr(ATTR_SYS, "Velox OS 0.6 (UEFI x86-64)\n");
+    cprintf_attr(ATTR_SYS, "Velox OS 0.7 (UEFI x86-64)\n");
     cprintf("  firmware  %s (rev %08x)\n", fw, gST->FirmwareRevision);
     cprintf("  cpu       %s\n", g_cpu.brand[0] ? g_cpu.brand : "(unknown)");
     cprintf("  vendor    %s\n", g_cpu.vendor);
@@ -307,7 +332,11 @@ static void cmd_gfxmode(const char *arg)
                          idx, n - 1);
             return;
         }
-        if (gfx_mode_set(idx) != 0) {
+        int rc = gfx_mode_set(idx);
+        if (rc == -2)
+            return;         /* framebuffer rejected: gfx_mode_set has
+                             * already said why and reverted */
+        if (rc != 0) {
             cprintf_attr(ATTR_ERR, "gfxmode: SetMode(%d) failed\n", idx);
             return;
         }
@@ -326,13 +355,6 @@ static void cmd_gfxmode(const char *arg)
                     i == cur ? '*' : ' ', i, h, v, f, s);
         }
     }
-}
-
-static void cmd_gopscan(void)
-{
-    extern int gfx_scan_gop(void);
-    if (gfx_scan_gop() < 0)
-        cprintf_attr(ATTR_ERR, "gopscan: handle scan unavailable\n");
 }
 
 static void cmd_keys(void)
@@ -495,7 +517,7 @@ static void cmd_bench(void)
             (unsigned long long)ms);
 }
 
-/* ---- v0.6: storage ---- */
+/* ---- v0.7: storage ---- */
 
 static void cmd_disk(void)
 {
@@ -503,7 +525,6 @@ static void cmd_disk(void)
 
     if (!n) {
         cprintf_attr(ATTR_SYS, "no AHCI disks found\n");
-        ahci_diag();
         return;
     }
     cprintf_attr(ATTR_SYS, "disks: %d\n", n);
@@ -516,7 +537,8 @@ static void cmd_disk(void)
         for (int p = 0; p < d->nparts; p++) {
             const disk_part_t *pt = &d->parts[p];
             const char *fs = pt->fat == 32 ? "FAT32" :
-                             pt->fat == 16 ? "FAT16" : "-";
+                             pt->fat == 16 ? "FAT16" :
+                             pt->fat == 12 ? "FAT12" : "-";
             cprintf("    %d: %llu +%llu  type 0x%02x  %-5s", p,
                     (unsigned long long)pt->start_lba,
                     (unsigned long long)pt->n_sectors, pt->type, fs);
@@ -529,14 +551,57 @@ static void cmd_disk(void)
     }
 }
 
-/* shared prologue for ls/cat: init, find the default FAT volume,
- * mount it. Returns 1 with v filled; prints the reason otherwise. */
+/* Parse an optional "disk:part" volume selector at the head of an
+ * argument (v0.7 volume selection: `ls 1:0 /dir`, `cat 0:2 file`).
+ * Returns 1 and fills the disk/part indices, advancing *rest past the
+ * selector and any spaces; returns 0 when there is no selector (the
+ * whole argument is a path - bare `ls`/`ls /path` and `cat /path`
+ * keep working). */
+static int vol_parse(const char *arg, int *di, int *pi, const char **rest)
+{
+    int d = 0, p = 0;
+    const char *s = arg;
+
+    if (!s || (*s < '0' || *s > '9'))
+        return 0;
+    while (*s >= '0' && *s <= '9')
+        d = d * 10 + (*s++ - '0');
+    if (*s != ':')
+        return 0;
+    s++;
+    if (*s < '0' || *s > '9')
+        return 0;
+    while (*s >= '0' && *s <= '9')
+        p = p * 10 + (*s++ - '0');
+    while (*s == ' ')
+        s++;
+    *di = d;
+    *pi = p;
+    *rest = s;
+    return 1;
+}
+
+/* shared prologue for ls/cat: init the registry and mount the volume.
+ * *di < 0 picks the default FAT volume (and is then resolved to the
+ * disk that holds it, so callers can report what was mounted);
+ * otherwise disk *di part *pi is mounted as named (validated against
+ * the registry, but not required to be a probed FAT volume - the
+ * mount decides). Returns 1 with v filled; prints the reason otherwise. */
 static int vol_open(fat_vol_t *v, int *di, int *pi)
 {
     disk_init();
-    if (!disk_default_fat_part(di, pi)) {
-        cprintf_attr(ATTR_SYS, "no FAT16/32 volume found (see 'disk')\n");
-        return 0;
+    if (*di < 0) {
+        if (!disk_default_fat_part(di, pi)) {
+            cprintf_attr(ATTR_SYS, "no FAT volume found (see 'disk')\n");
+            return 0;
+        }
+    } else {
+        disk_t *d = disk_at(*di);
+        if (!d || !d->usable || *pi < 0 || *pi >= d->nparts) {
+            cprintf_attr(ATTR_ERR, "no disk%d part%d (see 'disk')\n",
+                         *di, *pi);
+            return 0;
+        }
     }
     if (fat_mount(*di, *pi, v) != 0) {
         cprintf_attr(ATTR_SYS, "cannot mount disk%d part%d\n", *di, *pi);
@@ -545,11 +610,15 @@ static int vol_open(fat_vol_t *v, int *di, int *pi)
     return 1;
 }
 
-static void cmd_ls(const char *path)
+static void cmd_ls(const char *arg)
 {
     fat_vol_t v;
-    int di, pi;
+    int di = -1, pi = 0;
+    const char *path = arg;
 
+    if (vol_parse(arg, &di, &pi, &path)) {
+        /* "disk:part" selector consumed; the remainder is the path */
+    }
     if (!vol_open(&v, &di, &pi))
         return;
 
@@ -560,7 +629,7 @@ static void cmd_ls(const char *path)
     int n = fat_ls(&v, (path && *path) ? path : "/", ents, 64, &overflow);
 
     if (n < 0) {
-        cprintf("ls: cannot list '%s'\n", path ? path : "/");
+        cprintf("ls: cannot list '%s'\n", (path && *path) ? path : "/");
         fat_unmount(&v);
         return;
     }
@@ -580,13 +649,17 @@ static void cmd_ls(const char *path)
 
 #define CAT_CAP (1024 * 1024)     /* 1 MiB: serial-safe upper bound */
 
-static void cmd_cat(const char *path)
+static void cmd_cat(const char *arg)
 {
     fat_vol_t v;
-    int di, pi;
+    int di = -1, pi = 0;
+    const char *path = arg;
 
+    if (vol_parse(arg, &di, &pi, &path)) {
+        /* "disk:part" selector consumed; the remainder is the path */
+    }
     if (!path || !*path) {
-        cprintf("usage: cat <path>\n");
+        cprintf("usage: cat [disk:part] <path>\n");
         return;
     }
     if (!vol_open(&v, &di, &pi))
@@ -696,7 +769,6 @@ static void run_command(char *cmd)
     else if (!velox_strcmp(cmd, "mm"))     cmd_mm();
     else if (!velox_strcmp(cmd, "fault"))  cmd_fault(arg);
     else if (!velox_strcmp(cmd, "gfxmode")) cmd_gfxmode(arg);
-    else if (!velox_strcmp(cmd, "gopscan")) cmd_gopscan();
     else if (!velox_strcmp(cmd, "disk"))   cmd_disk();
     else if (!velox_strcmp(cmd, "ls"))     cmd_ls(arg);
     else if (!velox_strcmp(cmd, "cat"))    cmd_cat(arg);
@@ -740,7 +812,7 @@ static void try_complete(void)
 void shell_init(void)
 {
     cprintf_attr(ATTR_SYS,
-        "Velox OS 0.6 - UEFI x86-64 kernel\n"
+        "Velox OS 0.7 - UEFI x86-64 kernel\n"
         "Type 'help' for commands.\n\n");
     line_len = line_pos = 0;
     hist_count = 0;
@@ -749,12 +821,33 @@ void shell_init(void)
     line_redraw();
 }
 
+/* ---- firmware watchdog (crash-recovery net) -------------------------
+ * main.c arms the firmware watchdog at boot; this re-arms it about once
+ * a second from the shell loop. A healthy shell keeps resetting the
+ * countdown, so the machine is never reset while Velox is running. When
+ * a command hangs or the CPU triple-faults, this stops running, the
+ * countdown expires (VELOX_WDT_SECS), and the firmware resets the box -
+ * an unattended crash recovers by itself, no power cycle needed. */
+static UINT64 wdog_last_pet;
+
+static void wdog_pet(void)
+{
+    UINT64 now = velox_rdtsc();
+
+    if (wdog_last_pet != 0 && now - wdog_last_pet < time_hz())
+        return;                     /* petted within the last second */
+    wdog_last_pet = now;
+    if (gBS && gBS->SetWatchdogTimer)
+        gBS->SetWatchdogTimer(VELOX_WDT_SECS, 0, 0, NULL);
+}
+
 void shell_loop(void)
 {
     for (;;) {
         int k;
         int sync_dirty = 0;
 
+        wdog_pet();          /* feed the crash-recovery watchdog */
         input_poll();
         while ((k = input_get()) >= 0) {
             if (k >= 32 && k < 127) {
@@ -766,6 +859,7 @@ void shell_loop(void)
             } else if (k == KEY_ENTER) {
                 char cmd[LINE_MAX_CMD + 1];
 
+                line_validate("enter");
                 line[line_len] = '\0';
                 velox_memcpy(cmd, line, line_len + 1);
                 hist_push(cmd);

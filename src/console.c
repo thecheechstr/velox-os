@@ -123,16 +123,19 @@ static void commit_line(void)
     lineattr[slot] = (UINT8)pend_attr;
     pend_len = 0;
 
-    be->draw_row(win_top + slot, linebuf[slot], lineattr[slot]);
-
-    /* mirror newly committed lines to a UART tap (not to the serial
-     * backend, which already streams them via draw_row); blank lines
-     * are skipped so routine empty commits add no stray newlines */
+    /* Mirror to the UART tap before drawing: if the display backend
+     * faults mid-row (e.g. a framebuffer invalidated by a mode
+     * change), the line still reaches the tap - a panic that dies
+     * inside its own draw would otherwise be silent on serial. Blank
+     * lines are skipped so routine empty commits add no stray
+     * newlines. */
     if (serial_tap && linebuf[slot][0]) {
         serial_write(linebuf[slot]);
         serial_putc('\r');
         serial_putc('\n');
     }
+
+    be->draw_row(win_top + slot, linebuf[slot], lineattr[slot]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -153,7 +156,8 @@ void console_init(void)
 
     if (gfx_probe() == 0)
         be = &gfx_backend;
-    else if (serial_present())
+    else
+    if (serial_present())
         be = &serial_backend;
     else
         be = &txt_backend;

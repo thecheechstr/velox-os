@@ -10,6 +10,7 @@ VPATH   := src
 
 CFLAGS  := -target x86_64-unknown-uefi -ffreestanding -fno-stack-protector \
            -O2 -Wall -Wextra -std=c11 -g -MMD -MP
+CFLAGS  += $(EXTRA_CFLAGS)
 ASFLAGS := $(filter-out -std=c11,$(CFLAGS))
 LDFLAGS := /nologo /nodefaultlib /entry:efi_main \
            /subsystem:EFI_APPLICATION /out:velox.efi

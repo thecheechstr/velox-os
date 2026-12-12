@@ -2,13 +2,15 @@
 #include "uefi.h"
 
 /*
- * Minimal AHCI driver (v0.6): polling, DMA reads only.
+ * Minimal AHCI driver (v0.7): polling, DMA reads + IDENTIFY.
  *
  * One controller (the first PCI class 0x01/0x06 device), all its
  * implemented ports. Each port that reports a device gets a command
  * list, a command table and a FIS receive buffer; reads go out as
- * READ DMA EXT (0x25) with a single PRDT entry (callers pass buffers
- * from mem_alloc_pages, which are physically contiguous). Completion
+ * READ DMA EXT (0x25) and the device identity as IDENTIFY DEVICE
+ * (0xEC) - over AHCI both are DMAed through the PRDT by the HBA -
+ * with a single PRDT entry (callers pass buffers from
+ * mem_alloc_pages, which are physically contiguous). Completion
  * is polled on PxIS - no interrupts, no NCQ, no writes, no port
  * multipliers. Firmware is never reset wholesale; each port's engine
  * is stopped and re-initialized under us instead.
@@ -41,6 +43,3 @@ int  ahci_identify(ahci_disk_t *d);
  * physically contiguous mem_alloc_pages buffer (the PRDT describes it
  * as one physical run). 0 on success, <0 on error/timeout. */
 int  ahci_read(ahci_disk_t *d, UINT64 lba, UINT32 sectors, void *buf);
-
-/* Dump PCI/BAR/host/port state (used when no disks were found) */
-void ahci_diag(void);

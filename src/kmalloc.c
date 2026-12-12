@@ -10,6 +10,7 @@
 #include "kmalloc.h"
 #include "mem.h"
 #include "panic.h"
+#include "printf.h"
 #include "string.h"
 
 #define HDR_SIZE   8
@@ -28,7 +29,9 @@ static UINT32  heap_blocks;
 
 void kmalloc_init(void)
 {
-    UINT64 base = mem_alloc_pages(HEAP_PAGES);
+    UINT64 base;
+
+    base = mem_alloc_pages(HEAP_PAGES);
 
     heap      = (UINT8 *)(UINTN)base;
     heap_size = HEAP_PAGES * PAGE_SIZE;

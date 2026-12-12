@@ -8,6 +8,8 @@
  */
 #include "mem.h"
 #include "panic.h"
+#include "printf.h"
+#include "mm.h"
 #include "string.h"
 
 #define PMM_MAX_BYTES  (8ULL << 30)                 /* managed window */
@@ -60,12 +62,19 @@ static UINT64 phys_of(UINT64 virt)
     return virt;
 }
 
-void mem_init(void)
+/* One GetMemoryMap + walk pass: query the size, fetch the map, walk the
+ * descriptors and clear the bitmap for every conventional region inside
+ * the managed window. Returns the usable page count. A valid firmware
+ * map always carries conventional RAM above 2 MiB, so 0 means the
+ * descriptor buffer came back empty or corrupted - the caller retries
+ * with a fresh buffer before giving up. */
+static UINT64 mem_walk_once(void)
 {
     EFI_MEMORY_DESCRIPTOR *map = NULL;
     UINTN  size = 0, map_key = 0, desc_size = 0;
     UINT32 desc_ver = 0;
     UINT8 *p, *end;
+    int    got_map = 0;
 
     /* bitmap starts fully "used"; conventional memory clears bits */
     velox_memset(bitmap, 0xFF, sizeof(bitmap));
@@ -74,8 +83,10 @@ void mem_init(void)
     for (UINTN tries = 0; tries < 8; tries++) {
         EFI_STATUS st = gBS->GetMemoryMap(&size, map, &map_key,
                                           &desc_size, &desc_ver);
-        if (st == EFI_SUCCESS)
+        if (st == EFI_SUCCESS) {
+            got_map = 1;
             break;
+        }
         if (st != EFI_BUFFER_TOO_SMALL)
             panic("GetMemoryMap failed: 0x%016llx", (unsigned long long)st);
         if (map)
@@ -85,7 +96,7 @@ void mem_init(void)
         if (st != EFI_SUCCESS || !map)
             panic("cannot allocate memory map buffer");
     }
-    if (!map)
+    if (!got_map)
         panic("GetMemoryMap never succeeded");
 
     p   = (UINT8 *)map;
@@ -135,9 +146,34 @@ void mem_init(void)
     }
 
     gBS->FreePool(map);
+    return managed_pages;
+}
 
-    if (managed_pages == 0)
-        panic("no usable memory found in firmware memory map");
+void mem_init(void)
+{
+    /* A valid firmware map always reports conventional RAM above 2 MiB,
+     * so a walk that finds nothing usable means the descriptor buffer
+     * was corrupted in transit (observed intermittently under QEMU: the
+     * "no usable memory" panic, ~1 boot in 3 on one build). Refetch
+     * with a fresh buffer up to two more times - if the corruption was
+     * transient the machine boots anyway instead of halting - and only
+     * panic when three passes in a row come up empty. */
+    for (int attempt = 0; ; attempt++) {
+        UINT64 usable = mem_walk_once();
+
+        if (usable > 0)
+            return;
+        if (attempt >= 2)
+            panic("no usable memory found in firmware memory map");
+        cprintf("[mem] attempt %d: firmware map yielded no usable memory"
+                " - refetching\n", attempt + 1);
+        /* reset PMM state for a clean retry: a failed pass could have
+         * accumulated total_ram_bytes before finding nothing usable */
+        total_ram_bytes = 0;
+        managed_pages   = 0;
+        free_pages      = 0;
+        nregions        = 0;
+    }
 }
 
 UINT64 mem_alloc_page(void)

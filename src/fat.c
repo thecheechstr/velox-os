@@ -1,12 +1,15 @@
 /*
- * Velox OS - FAT16/32 read-only volume driver (v0.6).
+ * Velox OS - FAT12/16/32 read-only volume driver (v0.7).
  *
  * Geometry follows the BIOS Parameter Block of the partition's boot
  * sector; only the fields the reader actually needs are consulted
  * (bps, spc, reserved, nfats, FAT size, root geometry, total sectors),
- * so mformat- and mkfs.vfat-built volumes behave the same. FAT12 is
- * detected and refused. Long file names (Windows LFN entries) take
- * precedence over the 8.3 alias; both are matched case-insensitively.
+ * so mformat- and mkfs.vfat-built volumes behave the same. The FAT
+ * type follows the cluster count (spec: < 4085 -> FAT12, < 65525 ->
+ * FAT16, else FAT32), with the System-ID label trusted only to keep a
+ * small-but-forced FAT16 volume on 16-bit entries. Long file names
+ * (Windows LFN entries) take precedence over the 8.3 alias; both are
+ * matched case-insensitively.
  *
  * The LFN entry layout below was verified byte-for-byte against real
  * mformat/mcopy output: sequence at 0x00 (bits 5:0 = chunk index,
@@ -51,10 +54,31 @@ static UINT32 ld32(const UINT8 *p)
 /* ---- FAT chain ---- */
 
 /* Next cluster in the chain; 0xFFFFFFFF means end. The entry may
- * straddle a 512 B sector boundary on 4 KiB-sector volumes, so two
- * sectors are always read around it. */
+ * straddle a 512 B sector boundary (on 4 KiB-sector volumes, and for
+ * FAT12's 1.5-byte entries at any offset 511), so two sectors are
+ * always read around it. */
 static UINT32 fat_next_cluster(fat_vol_t *v, UINT32 c)
 {
+    UINT32 val;
+
+    if (v->bits == 12) {
+        /* 12-bit entries: cluster c lives at byte c + c/2 (1.5 bytes
+         * each). Odd clusters use the high 12 bits of the pair, even
+         * clusters the low 12; both halves are in the two sectors
+         * read below, including the straddling case. */
+        UINT64 foff = (UINT64)c + ((UINT64)c >> 1);
+        UINT64 lba  = v->reserved + (foff >> 9);
+        UINT32 off  = (UINT32)(foff & 511);
+
+        if (disk_read_part(v->disk, v->part, lba, 2, v->fat_buf) != 0)
+            return 0xFFFFFFFFu;
+        val = (c & 1) ? (ld16(v->fat_buf + off) >> 4)
+                      : (ld16(v->fat_buf + off) & 0x0FFF);
+        if (val >= 0xFF8)
+            return 0xFFFFFFFFu;                 /* end of chain (FAT12) */
+        return val;
+    }
+
     UINT32 esz  = (v->bits == 32) ? 4 : 2;
     UINT64 foff = (UINT64)c * esz;              /* byte offset in FAT 1 */
     UINT64 lba  = v->reserved + (foff >> 9);
@@ -63,11 +87,10 @@ static UINT32 fat_next_cluster(fat_vol_t *v, UINT32 c)
     if (disk_read_part(v->disk, v->part, lba, 2, v->fat_buf) != 0)
         return 0xFFFFFFFFu;
 
-    UINT32 val;
     if (v->bits == 32) {
         val = ld32(v->fat_buf + off) & 0x0FFFFFFFu;
     } else {
-        val = ld16(v->fat_buf + off);           /* FAT12 refused at mount */
+        val = ld16(v->fat_buf + off);
         if (val >= 0xFFF8)
             return 0xFFFFFFFFu;                 /* end of chain (FAT16) */
     }
@@ -227,8 +250,8 @@ static int fat_enum_dir(fat_vol_t *v, UINT32 dir_cluster,
     lfn_state_t st;
     velox_memset(&st, 0, sizeof(st));
 
-    /* root of a FAT16 volume is a fixed-area directory */
-    if (dir_cluster == 0 && v->bits == 16) {
+    /* root of a FAT12/16 volume is a fixed-area directory */
+    if (dir_cluster == 0 && v->bits != 32) {
         UINT64 nent_secs = ((UINT64)v->root_nent * DIR_ENT_SZ + 511) / 512;
         for (UINT64 s = 0; s < nent_secs; s++) {
             if (disk_read_part(v->disk, v->part, v->root_lba + s, 1,
@@ -360,9 +383,17 @@ int fat_mount(int disk_i, int part_i, fat_vol_t *v)
         goto fail;
     if (v->bits == 16 && v->nclusters >= FAT16_MAX_CLUSTERS)
         goto fail;                             /* really FAT32, fields lie */
-    if (v->nclusters < FAT12_MAX_CLUSTERS &&
-        velox_memcmp(b + 0x36, "FAT16", 5) != 0)
-        goto fail;                             /* FAT12 (or junk): refuse */
+    if (v->nclusters < FAT12_MAX_CLUSTERS) {
+        /* small volume: the spec's cluster-count rule says FAT12,
+         * unless the boot sector's System-ID field says "FAT16" -
+         * a formatter forced below the count threshold keeps 16-bit
+         * entries, and the label is the only way to know. A FAT32
+         * BPB with this few clusters is junk. */
+        if (v->bits == 32)
+            goto fail;
+        if (velox_memcmp(b + 0x36, "FAT16", 5) != 0)
+            v->bits = 12;
+    }
     return 0;
 
 fail:

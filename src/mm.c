@@ -66,6 +66,15 @@ static int    g_hole, g_text_ro;
 /* first free 4 KiB slot in the high window (image occupies slots
  * 0..g_img_size/4096-1); mm_map_mmio hands out slots from here up */
 static UINT64 g_hi_slot;
+/* the image's end slot, recorded once at mm_init: the hard floor below
+ * which MMIO mappings must never fall. g_hi_slot is only ever set here
+ * and advanced forward, so a value below this floor means the variable
+ * was corrupted; mm_map_mmio restores it rather than handing out a slot
+ * that would alias the image (seen once under QEMU/TCG: g_hi_slot read
+ * as 0, the MMIO mapping landed on the image's page 0, and AHCI
+ * "registers" came back as the PE DOS header, cap=0x00785a4d with "MZ"
+ * in the low half-word). */
+static UINT64 g_mmio_floor;
 
 extern void mm_after_switch(void);   /* in main.c: rest of bring-up */
 extern EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st);
@@ -169,6 +178,7 @@ void mm_init(void)
     }
     g_img_size = (g_img_size + 4095) & ~0xFFFULL;
     g_hi_slot  = g_img_size / 4096;    /* image owns slots [0, g_hi_slot) */
+    g_mmio_floor = g_hi_slot;          /* MMIO must never drop below this */
 
     /* copy the firmware's PML4 verbatim */
     velox_memcpy(pml4, (const void *)cr3, 4096);
@@ -241,14 +251,18 @@ UINT64  mm_image_size(void) { return g_img_size; }
 int     mm_hole(void)       { return g_hole; }
 int     mm_text_ro(void)    { return g_text_ro; }
 
-/* Fault-free presence walk of the loaded page tables for one virtual
+/* Fault-free presence walk of the live page tables for one virtual
  * address: PML4 -> PDPT -> PD (honoring PSE big pages) -> PT. The walk
- * touches only Velox's own table pages, so it can never fault itself -
- * that is the point: the exception diagnostics use it to decide
- * whether the faulting RIP/RSP are safe to read. */
+ * starts at the current CR3 and touches only page-table pages, which
+ * are mapped by definition (the CPU itself walks them on every
+ * access), so it can never fault itself - that is the point: the
+ * exception diagnostics use it to decide whether the faulting
+ * RIP/RSP are safe to read. Walking the live CR3 (rather than a
+ * private copy) keeps the answer truthful at every boot stage,
+ * including before mm_init() has installed our own tables. */
 int mm_va_readable(UINT64 va)
 {
-    UINT64 *tbl = pml4;
+    UINT64 *tbl = (UINT64 *)(UINTN)(read_cr3() & 0x000FFFFFFFFFF000ULL);
     UINT64  ent;
 
     for (int shift = 39; shift >= 21; shift -= 9) {
@@ -272,8 +286,15 @@ int mm_va_readable(UINT64 va)
 UINT64 mm_map_mmio(UINT64 phys, UINT64 size)
 {
     UINT64 npages = (size + 4095) / 4096;
-    UINT64 slot0  = g_hi_slot;
-    UINT64 va;
+    UINT64 slot0, va;
+
+    /* g_hi_slot only ever moves forward from the image's end, so a
+     * value below the floor means it was corrupted. Reset the frontier
+     * instead of handing out a slot that would alias the image - see the
+     * g_mmio_floor comment. */
+    if (g_hi_slot < g_mmio_floor)
+        g_hi_slot = g_mmio_floor;
+    slot0 = g_hi_slot;
 
     if (slot0 + npages > HI_MAX_PAGES)
         panic("mm: high window exhausted mapping MMIO");

@@ -15,13 +15,21 @@ UEFI gives Velox, for free and without a single hardware driver:
   anything the firmware bridged)
 - **Memory discovery** — the firmware memory map
 - **Timing** — the TSC, calibrated against a firmware timer event;
-  since v0.3 an exact PIT tick clock layered on top of it
+  a PIT tick clock has layered on top of it since v0.3, but v0.7
+  ships with the tick disabled (see Known limitations) and runs on
+  the TSC alone, exactly as v0.6 did
 - **Reset** — `ResetSystem()`
 
-The whole OS is ~7,200 lines of C and assembly, zero dependencies.
+The whole OS is ~7,700 lines of C and assembly, zero dependencies.
 v0.6 adds read-only storage: an AHCI driver, GPT/MBR partition scans
 and a FAT16/32 reader, surfaced as the `disk`, `ls` and `cat` shell
 commands — validated on real hardware against a 1 TB GPT disk.
+v0.7 adds dedicated IST stacks for every trap, a firmware-watchdog
+crash-recovery net, GOP mode-switch validation, FAT12, volume
+selection, IDENTIFY DEVICE, and serial hot-load (`flash`/`flashdisk`):
+a new image can be received over the serial cable and run from RAM —
+or written to the boot ESP — without touching the machine physically
+(host side: `sendfile.py` / `flashdisk-send.py` in the repo root).
 
 ## Building
 
@@ -75,7 +83,7 @@ qemu-system-x86_64 -machine q35 \
 | `about`     | CPU, firmware, console information                   |
 | `mem`       | memory manager + heap statistics                     |
 | `map`       | firmware conventional memory regions                 |
-| `uptime`    | time since boot (PIT ticks + TSC)                    |
+| `uptime`    | time since boot (TSC clock; tick off in v0.7)        |
 | `time`      | TSC frequency and calibration status                 |
 | `clear`     | clear the output window                              |
 | `echo`      | print text                                           |
@@ -85,10 +93,9 @@ qemu-system-x86_64 -machine q35 \
 | `mm`        | page tables and higher-half layout                   |
 | `fault`     | trigger a CPU exception (ud2/div/gp/null/ro)         |
 | `gfxmode`   | list GOP modes / switch to mode n                    |
-| `gopscan`   | list handles exposing GOP                            |
 | `disk`      | disks, partitions and FAT volumes                    |
-| `ls [path]` | list a directory of the first FAT volume             |
-| `cat <path>`| print a file from the first FAT volume               |
+| `ls [d:p] [path]` | list a directory of a FAT volume (default: first) |
+| `cat [d:p] <path>` | print a file from a FAT volume (default: first) |
 | `flash`     | receive an image over serial and run it (RAM-only)   |
 | `flashdisk` | receive, write to the boot ESP, then run it          |
 | `reset`     | warm reboot via UEFI ResetSystem                     |
@@ -113,7 +120,7 @@ qemu-system-x86_64 -machine q35 \
   reposition), so a serial console sees exactly what the display
   console shows.
 
-## Storage (v0.6)
+## Storage (v0.6, extended in v0.7)
 
 Read-only disk access, polled end to end (no interrupts, no DMA
 interrupt handling — reliability first):
@@ -125,29 +132,38 @@ interrupt handling — reliability first):
   relies on the firmware's cold init — resetting the HBA (GHC.HR) was
   tried and reverted: on a real ICH it leaves the port engine unable
   to re-raise LIST_ON.
+- **IDENTIFY DEVICE** (v0.7): issued over the same DMA command path
+  as a read (the HBA delivers the 512-byte identity as a DMA write;
+  no PIO Setup FIS exchange). Model/firmware/serial and the 48-bit
+  capacity are parsed when the device populates them; an empty
+  identity is reported on the console and falls back to the GPT/MBR
+  capacity — an IDENTIFY failure is never fatal, because the port
+  already proved itself with the probe read.
 - **Partition scans** (`src/disk.c`): GPT is preferred (LBA 1,
   "EFI PART"); an MBR at LBA 0 is the fallback. Every partition gets
-  a FAT mount probe so `ls`/`cat` can pick the first FAT16/32 volume
-  without the user naming it.
-- **FAT** (`src/fat.c`): FAT16 and FAT32, read-only. Long file names
-  (LFN, up to 260 characters) are reassembled from their fragments;
-  paths are case-insensitive. Volume labels and deleted entries are
-  skipped.
-- **Commands**: `disk` lists disks/partitions/volumes, `ls` lists a
-  directory, `cat` streams a file (1 MiB cap, non-printables shown as
-  `.`).
+  a FAT mount probe so `ls`/`cat` can pick a volume without the user
+  naming it; a `disk:part` prefix selects one explicitly (v0.7),
+  defaulting to the first FAT volume found.
+- **FAT** (`src/fat.c`): FAT12, FAT16 and FAT32, read-only — the type
+  follows the cluster count (spec: < 4085 -> FAT12, < 65525 -> FAT16,
+  else FAT32), with 1.5-byte FAT12 entries handled across sector
+  boundaries. Long file names (LFN, up to 260 characters) are
+  reassembled from their fragments; paths are case-insensitive.
+  Volume labels and deleted entries are skipped.
+- **Commands**: `disk` lists disks/partitions/volumes (plus the model
+  string when IDENTIFY provided one), `ls` lists a directory, `cat`
+  streams a file (1 MiB cap, non-printables shown as `.`).
 
-What is deliberately *not* in v0.6: disk writes, IDENTIFY DEVICE
-(the PIO data-in phase is not implemented; capacity comes from the
-GPT's LastUsableLBA instead), FAT12, NVMe, and volume selection
-(`ls`/`cat` always use the first FAT volume).
+What is still *not* in v0.7: disk writes (the ESP is only written by
+the `flashdisk` debug aid, through the firmware's FAT protocol) and
+NVMe.
 
 ## Architecture
 
 ```
 src/
   uefi.h      self-contained UEFI definitions (verified vs EDK2)
-  main.c      efi_main: bring-up order + title bar
+  main.c      efi_main: bring-up order, watchdog arming, title bar
   console.c   shared window model + backend dispatch
   txtcon.c    console backend: UEFI Simple Text Output
   gfx.c       console backend: GOP framebuffer + 8x16 font
@@ -156,7 +172,8 @@ src/
   serial.c    serial backend + polled UART driver
   font.h      generated bitmap font (tools/gen_font.py)
   input.c     keyboard ring buffer on Simple Text Input (+ serial RX,
-              escape-sequence assembly for serial arrows)
+              escape-sequence assembly; master PIC masked around the
+              firmware ConIn call, mask state saved and restored)
   shell.c     line editor + commands
   mem.c       physical memory manager (bitmap over UEFI memory map)
   kmalloc.c   kernel heap (arena, first-fit, coalescing)
@@ -169,7 +186,8 @@ src/
   xfer.c      serial file transfer + flash/flashdisk hot-load
   cpu.c       CPUID identification
   time.c      TSC timing, calibrated via firmware timer event
-  traps.c     IDT/GDT ownership, exception diagnostics, PIT ticks
+  traps.c     IDT/GDT ownership, IST stacks, exception diagnostics,
+              PIT tick handoff (present, disabled in this build)
   stubs.S     exception/IRQ0 assembly stubs (frame -> C handoff)
   printf.c    freestanding formatted output
   string.c    freestanding string/memory routines
@@ -198,20 +216,45 @@ tools/
   silence. The memory dumps at the faulting RIP/RSP are guarded by a
   fault-free page-table walk (`mm_va_readable`), so a fault at a wild
   pointer still produces the complete report instead of a nested fault
-  parking the machine mid-diagnostic. Vector 0x20 is Velox's tick clock: the PIT is programmed for
-  ~1000 Hz and every tick timestamps the TSC, which fills in the
-  sub-millisecond fraction; `uptime` combines the exact tick count with
-  that fraction. A firmware handler at 0x20 is detected but bypassed -
-  chaining left OVMF's handler running under our table/PIT ownership,
-  and it was observed to fault (spurious #GP in firmware code) after
-  minutes of idling; firmware timer services are not needed at runtime
-  (v0.1 ran with no interrupts at all), so owning the vector and the
-  counter outright is the reliable choice. Under OVMF the master PIC
-  still arrives with IRQ0 masked (IMR 0xff): `traps` reports the mask
-  state and a live tick check, and the clock falls back to pure TSC
-  when ticks are silent. Unmasking the PIC at boot was observed to
-  trip a spurious exception under OVMF; fixing the handoff mask
-  remains open.
+  parking the machine mid-diagnostic. Since v0.7 every gate runs on a
+   dedicated IST stack (TSS + IST1), so a tick or exception landing in
+   a deep context can no longer overflow the stack of the code it
+   interrupted.
+
+   Vector 0x20 is Velox's tick clock: the PIT is programmed for
+   ~1000 Hz and every tick would timestamp the TSC. The full 8259A
+   handoff (mask all, ICW re-init, drain, unmask IRQ0) lives in
+   `traps_ticks_enable()` - but v0.7 does not call it. An A/B bisect
+   on the real AMI board (2026-12-12) showed a live tick destabilises
+   the machine: polled serial RX corrupted on roughly half of all xfer
+   frames, gfx mode switches glitched or froze the box, `reset` hung,
+   and the shell died idle within minutes - while an otherwise identical
+   build with this single call removed was clean on all four. Velox
+   therefore runs interrupt-free on the pure TSC clock, exactly as v0.6
+   did; `uptime` prints "(TSC ticks since calibration)" and `traps`
+   reports the silent tick honestly. The handoff implementation stays
+   in traps.c for a board that tolerates it. Under OVMF the handoff is
+   also load-bearing: the firmware leaves the PIC's vector base unset,
+   so an unmasked IRQ0 arrives as vector 0 - the "spurious vector-0
+   exception" of v0.3-v0.6. A full ICW re-init fixes the base, which
+   is why the tick build booted fine under QEMU and died on the real
+   board for a different reason. The same rule keeps the input path
+   honest: `input_poll()` masks the master PIC around the firmware's
+   ConIn (firmware re-enables interrupts, so `cli` alone does not hold
+   a pending tick out) and restores the mask it found - Velox never
+   changes the firmware's PIC state.
+- **Watchdog (v0.7).** Some firmware (including this AMI board) arms a
+  watchdog during boot and leaves it armed; Velox takes ownership of
+  it: `SetWatchdogTimer(300 s)` at boot, re-armed about once a second
+  from the shell loop. An unattended crash that stops the petting
+  resets the box by itself. A timeout of 0 disables it (v0.6's
+  behaviour).
+- **Mode-switch validation (v0.7).** `gfx_mode_set()` verifies the
+  firmware actually entered the requested GOP mode and reverts to the
+  previous one if it did not; a failed switch is reported by `gfxmode`
+  instead of leaving the console rendering into a dead framebuffer.
+  Committed lines are mirrored to a serial tap before being drawn, so
+  a bad mode can never take the serial console down with it.
 - **Virtual memory (v0.4).** Building page tables from scratch would
   mean guessing the firmware's memory types (the GOP framebuffer must
   stay uncacheable, device MMIO must not become cacheable), so Velox
@@ -298,6 +341,24 @@ hardware:
   graphics across five adapters / thirty modes / an EDID sweep, TSC
   calibration (3092–3094 MHz), and the complete line-editor suite
   over a 115200 8N1 serial link.
+- **v0.7 release candidate** (2026-12-12): QEMU/KVM cold-boot gate —
+  12/12 boots reach the shell and pass the `disk` marker; the same
+  binary hot-loaded onto the real machine: identity checks
+  (`traps`/`about`/`uptime`), gfx walk through all eleven modes with
+  visual confirmation, `reset`, full disk validation (GPT scan, FAT32
+  mount, listings), an 8/8-first-try xfer probe (eight real 1024 B
+  frames, zero NAKs, clean abort), a 1 h 14 m idle soak, the watchdog
+  halt test (decisive negative — see Known limitations), and
+  `flashdisk` ESP persistence: the image was written to the boot ESP
+  through the firmware FAT protocol, read-back-verified by the guest
+  and independently confirmed by `ls /EFI/BOOT` (75264 B on disk),
+  and the machine then rebooted into v0.7 from the persisted media —
+  boot-from-media on real hardware, the last untested path.
+
+Development-harness notes: QEMU's TCG mode has known serial read
+glitches under fast load — use KVM; OVMF occasionally fails to load
+the boot file from a freshly written ESP (a harness flake, auto-
+retried).
 
 ## Known limitations
 
@@ -306,18 +367,37 @@ hardware:
   ~4–5 flashes in one power cycle the window exhausts and Velox panics
   with "no free higher-half window". A cold boot or `reset` reclaims
   it. Normal boot-from-media use never hits this.
-- **No IDENTIFY DEVICE**: the AHCI PIO data-in phase is not
-  implemented, so disk model/serial/true capacity are not read; a
-  probe read of LBA 0 gates usability and capacity falls back to the
-  GPT's LastUsableLBA.
+- **IDENTIFY can answer empty**: the test machine's controller
+  returned no identity strings, so `disk` shows no model there and
+  capacity falls back to the GPT's LastUsableLBA; an empty identity
+  is reported on the console and never treated as a device failure.
 - **Read-only**: no disk writes; the ESP is only written by the
-  `flashdisk` debug aid (through the firmware's FAT protocol).
-- **One volume**: `ls`/`cat` always use the first FAT16/32 partition
-  found; there is no volume-selection syntax yet.
-- **FAT12** is not supported (skipped at mount).
-- **IRQ0 stays masked** under OVMF (the firmware handoff mask is not
-  fixed); the tick clock falls back to pure TSC when ticks are
-  silent, and `traps` reports the state honestly.
+  `flashdisk` debug aid (through the firmware's FAT protocol). Note
+  that `flashdisk` writes *every* firmware-visible volume holding
+  `\EFI\BOOT\BOOTX64.EFI` — including USB sticks, which Velox's own
+  disk layer cannot see (the firmware's FS enumeration does). On
+  2026-12-12 this persisted the RC to both the disk ESP and the
+  USB stick, replacing the v0.6 stick contents.
+- **The tick is off in v0.7.** The 1 kHz PIT tick (PIC handoff +
+  IRQ0 unmask + `sti`) is implemented in `traps_ticks_enable()` but
+  not called: on the real AMI board a live tick destabilises the
+  machine (see the Traps design note for the bisect evidence).
+  `uptime` runs on the TSC clock, as in v0.6; `traps` reports the
+  silent tick and the PIC mask state honestly. Why a firing tick
+  corrupts polled UART RX on this board (SMI/PIC virtualisation
+  suspected) was not pinned down.
+- **The firmware watchdog does not recover this board.** The WDT is
+  armed (300 s) and petted (1 Hz) — petting is proven by hour-long
+  uptimes without spurious resets — but the decisive test (2026-12-12:
+  `halt`, petting stops, 7 minutes watched on serial and screen)
+  produced no reset and no output: on this AMI board the expiry path
+  never fires, or fires into nothing observable. The `halt` message's
+  advice to power-cycle is accurate here. The design stays in (it
+  costs nothing and may work on other boards), but do not count on it
+  for unattended recovery on this machine.
+- **FAT paths use forward slashes**: `ls \EFI\BOOT` is rejected
+  ("cannot list"); `ls /EFI/BOOT` works. Backslash normalization is
+  not implemented.
 
 ## Roadmap
 
@@ -327,5 +407,5 @@ hardware:
 - [x] v0.4 — virtual memory (paging), higher-half kernel
 - [x] v0.5 — serial console (16550 UART): headless console + display tap
 - [x] v0.6 — storage: AHCI + GPT/MBR + FAT16/32 reader (`disk`/`ls`/`cat`)
-- [ ] v0.7 — volume selection, IDENTIFY/PIO data-in, FAT12, PIC handoff
+- [x] v0.7 — IST stacks, firmware watchdog, gfx mode validation, FAT12, volume selection, IDENTIFY, serial hot-load; PIC handoff implemented, tick disabled on real boards (see Known limitations)
 - [ ] v1.0  — ExitBootServices transition, own drivers, own scheduler

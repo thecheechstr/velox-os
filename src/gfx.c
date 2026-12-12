@@ -409,49 +409,67 @@ static void gfx_apply_mode(void)
     console_repaint_input();
 }
 
+/* Returns 0 on success, -1 when the firmware refuses the mode, and -2
+ * when the mode was accepted but its framebuffer failed validation -
+ * the previous mode is restored in that case (the caller must not
+ * print "now in mode"; gfx_mode_set has already reported why). */
 int gfx_mode_set(int idx)
 {
-    if (!gop || !gop->SetMode)
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
+    UINTN old_mode;
+    const char *why = NULL;
+
+    if (!gop || !gop->SetMode || !gop->Mode)
         return -1;
+    old_mode = gop->Mode->Mode;
     if (gop->SetMode(gop, (UINT32)idx) != EFI_SUCCESS)
         return -1;
+
+    /* The new mode must satisfy the same constraints gfx_probe enforces
+     * at boot. Firmware may accept a mode whose framebuffer is smaller
+     * than the resolution implies - or leave FrameBufferSize stale from
+     * the previous mode - and drawing into that walks off the end of
+     * the allocation into adjacent MMIO: the machine hangs with no
+     * chance to report it (the fault path itself paints the broken
+     * framebuffer). Validate before a single pixel is drawn; on
+     * failure, go back to the mode we came from. */
+    info = gop->Mode->Info;
+    if (!info)
+        why = "no mode info after SetMode";
+    else if (!gop->Mode->FrameBufferBase)
+        why = "no framebuffer";
+    else if (info->PixelFormat > 2)
+        why = "pixel format has no framebuffer";
+    else if ((int)info->HorizontalResolution < 320 ||
+             (int)info->VerticalResolution < 200)
+        why = "resolution too small";
+    else if (info->PixelsPerScanLine < info->HorizontalResolution)
+        why = "scanline stride shorter than width";
+    else if (gop->Mode->FrameBufferSize <
+             (UINTN)info->PixelsPerScanLine *
+             (UINTN)info->VerticalResolution * 4)
+        why = "framebuffer smaller than the resolution requires";
+    else if ((int)info->HorizontalResolution / FONT_W < 40 ||
+             (int)info->VerticalResolution / FONT_H < 12)
+        why = "too small for the console window";
+
+    if (why) {
+        cprintf_attr(ATTR_ERR, "gfxmode: mode %d rejected: %s\n",
+                     idx, why);
+        if (old_mode < gop->Mode->MaxMode &&
+            gop->SetMode(gop, (UINT32)old_mode) == EFI_SUCCESS) {
+            cprintf("reverted to mode %u\n", (unsigned)old_mode);
+            gfx_apply_mode();           /* repaint with the old mode */
+            return -2;
+        }
+        cprintf_attr(ATTR_ERR,
+                     "gfxmode: revert to mode %u failed - console "
+                     "state unknown\n", (unsigned)old_mode);
+        return -2;
+    }
+
     gfx_apply_mode();
     return 0;
-}
-
-/* Diagnostic (shell `gopscan`): list every handle exposing GOP, so a
- * firmware whose console output is not the GPU can still be inspected. */
-int gfx_scan_gop(void)
-{
-    EFI_GUID guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
-    UINTN count = 0, i;
-    EFI_HANDLE *handles = NULL;
-
-    if (!gBS || !gBS->LocateHandleBuffer)
-        return -1;
-    if (gBS->LocateHandleBuffer(2 /* ByProtocol */, &guid, NULL,
-                                &count, &handles) != EFI_SUCCESS || !handles)
-        return 0;
-    cprintf("gopscan: %d handle(s) expose GOP\n", (int)count);
-    for (i = 0; i < count; i++) {
-        void *iface = NULL;
-        if (gBS->HandleProtocol(handles[i], &guid, &iface) == EFI_SUCCESS &&
-            iface) {
-            EFI_GRAPHICS_OUTPUT_PROTOCOL *g =
-                (EFI_GRAPHICS_OUTPUT_PROTOCOL *)iface;
-            if (g->Mode && g->Mode->Info)
-                cprintf("  handle %u: %ux%u fmt %d scan %u\n",
-                        (unsigned)i,
-                        g->Mode->Info->HorizontalResolution,
-                        g->Mode->Info->VerticalResolution,
-                        (int)g->Mode->Info->PixelFormat,
-                        g->Mode->Info->PixelsPerScanLine);
-            else
-                cprintf("  handle %u: GOP (no mode info)\n", (unsigned)i);
-        }
-    }
-    gBS->FreePool(handles);
-    return (int)count;
 }
 
 const console_backend_t gfx_backend = {

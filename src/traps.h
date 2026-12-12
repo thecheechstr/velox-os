@@ -36,6 +36,10 @@ typedef struct {
 } exc_frame_t;
 
 void    traps_init(void);          /* copy+own IDT/GDT, program PIT */
+/* v0.7 PIC handoff: mask the 8259As, drain, re-assert the PIT and
+ * unmask IRQ0 - call once after time_init() so ticks start at the
+ * final divisor. Safe to call only after traps_init(). */
+void    traps_ticks_enable(void);
 int     traps_active(void);
 UINT64  traps_ticks(void);         /* IRQ0 ticks since init */
 UINT64  traps_tick_tsc(void);      /* TSC value recorded at last tick */

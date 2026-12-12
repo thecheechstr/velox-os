@@ -2,12 +2,14 @@
 #include "uefi.h"
 
 /*
- * FAT volume reader (v0.6): FAT16 and FAT32, long file names.
+ * FAT volume reader (v0.7): FAT12, FAT16 and FAT32, long file names.
  *
  * Read-only, built on the disk layer's partition-relative reads. All
  * DMA goes through the volume's bounce buffers (physically contiguous
  * mem_alloc_pages pages); assembled names are truncated to FAT_NAME_MAX
- * and non-ASCII characters become '?'. FAT12 is detected and refused.
+ * and non-ASCII characters become '?'. The FAT type follows the
+ * cluster count (spec rule), with the System-ID label trusted only to
+ * keep a small forced FAT16 on 16-bit entries.
  */
 
 #define FAT_NAME_MAX 128
@@ -15,7 +17,7 @@
 
 typedef struct {
     int    disk, part;
-    int    bits;                 /* 16 or 32 */
+    int    bits;                 /* 12, 16 or 32 */
     UINT32 bps, spc;
     UINT32 reserved, nfats, fatsz;
     UINT64 total_sectors;        /* partition size in 512 B sectors */

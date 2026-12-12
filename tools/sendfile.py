@@ -221,8 +221,12 @@ def send_file(link, path, trigger=True, ready_timeout=8.0, watch=6.0,
 
 def main():
     ap = argparse.ArgumentParser(description="send a file to Velox over serial")
+    # Positional order is <device> <file>, matching the usage examples below.
+    # (device is optional so --sock mode can pass just the file; argparse
+    # sends a lone positional to the required `file`, and a pair to device+file.)
+    ap.add_argument("device", nargs="?",
+                    help="serial device, e.g. /dev/ttyS4 (omit with --sock)")
     ap.add_argument("file", help="file to send (a PE/COFF .efi image)")
-    ap.add_argument("device", nargs="?", help="serial device, e.g. /dev/ttyS4")
     ap.add_argument("--sock", help="unix socket instead of a device (QEMU)")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--no-trigger", action="store_true",
@@ -238,6 +242,13 @@ def main():
         ap.error("provide a device or --sock")
     if not os.path.exists(args.file):
         ap.error(f"no such file: {args.file}")
+    # Catch the argument-order mistake: the device must be a serial port,
+    # not a regular file. (Opening a regular file as a port fails with an
+    # opaque ENOTTY from termios, so say it plainly.)
+    if args.device and not args.sock and os.path.isfile(args.device):
+        ap.error(f"device '{args.device}' is a regular file, not a serial "
+                 f"port - arguments are <device> <file>, e.g. "
+                 f"sendfile.py /dev/ttyS4 velox.efi")
 
     if args.sock:
         link = UnixSock(args.sock)

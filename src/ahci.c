@@ -1,5 +1,5 @@
 /*
- * Velox OS - AHCI driver (v0.6): polling, DMA reads only.
+ * Velox OS - AHCI driver (v0.7): polling, DMA reads + IDENTIFY.
  *
  * Register offsets, command-slot layout, the Register H2D FIS field
  * map and the fixed per-type offsets inside the FIS receive buffer
@@ -136,6 +136,15 @@ static int ahci_cmd(ahci_disk_t *d, UINT8 cmd_code, UINT64 lba,
     UINT8 *tbl = d->tbl_va;
     volatile UINT8 *r = d->regs;
 
+    /* never hand the controller a NULL/empty buffer: mem_phys_of(0)==0
+     * would make it DMA-write 512 bytes to physical 0. Refuse loudly. */
+    if (!buf || !buf_len) {
+        cprintf("[ahci] port%d: DMA refused buf=%p len=%u code=%02x "
+                "lba=%llx\n", d->port, buf, buf_len, cmd_code,
+                (unsigned long long)lba);
+        return -5;
+    }
+
     /* Register H2D FIS (20 bytes) at the head of the command table */
     velox_memset(tbl, 0, TBL_HDR_SZ);
     tbl[0]  = FIS_REG_H2D;
@@ -195,7 +204,13 @@ static int ahci_cmd(ahci_disk_t *d, UINT8 cmd_code, UINT64 lba,
 }
 
 /* IDENTIFY DEVICE: model/firmware/serial strings are stored byte
- * swapped inside each 16-bit word (char i lives at base + (i^1)). */
+ * swapped inside each 16-bit word (char i lives at base + (i^1)).
+ *
+ * The command is a PIO data-in in the ATA sense, but over AHCI the
+ * HBA performs the transfer as a DMA write into the PRDT buffer -
+ * the same command path as a read, completed by the D2H register
+ * FIS (verified against the QEMU AHCI/IDE models and the spec's
+ * PIO data-in handling). No PIO Setup FIS exchange is involved. */
 static void id_trim(char *s)
 {
     UINTN n = velox_strlen(s);
@@ -209,10 +224,22 @@ int ahci_identify(ahci_disk_t *d)
     int rc = ahci_cmd(d, CMD_IDENTIFY, 0, 0, id, 512);
 
     if (rc != 0) {
+        cprintf("[ahci] port%d IDENTIFY rc=%d\n", d->port, rc);
         mem_free_page((UINT64)(UINTN)id);
         return rc;
     }
+    /* Sanity: word 0 identifies the response. Spec-conforming
+     * controllers return 0x00EC (IDENTIFY DEVICE); QEMU's IDE model
+     * returns 0x0040 instead (ide_identify() in hw/ide/core.c writes
+     * put_le16(p + 0, 0x0040)). Anything else means the buffer holds
+     * stale or mis-directed DMA, not a device ID. */
     const UINT8 *b = (const UINT8 *)id;
+    if (id[0] != 0x00EC && id[0] != 0x0040) {
+        cprintf("[ahci] port%d IDENTIFY rejected, id0=%04x\n",
+                d->port, id[0]);
+        mem_free_page((UINT64)(UINTN)id);
+        return -4;
+    }
     for (int i = 0; i < 40; i++) d->model[i]    = (char)b[54 + (i ^ 1)];
     d->model[40] = '\0';
     for (int i = 0; i < 8; i++)  d->firmware[i] = (char)b[46 + (i ^ 1)];
@@ -223,12 +250,24 @@ int ahci_identify(ahci_disk_t *d)
     id_trim(d->firmware);
     id_trim(d->serial);
 
-    d->lba48 = (id[83] >> 10) & 1;
-    if (d->lba48)
-        d->sectors = (UINT64)id[100] | ((UINT64)id[101] << 16) |
-                     ((UINT64)id[102] << 32) | ((UINT64)id[103] << 48);
-    else
-        d->sectors = (UINT64)id[60] | ((UINT64)id[61] << 16);
+    /* capacity: the 48-bit field (words 100-103) when the device
+     * populates it, else the legacy 28-bit field (words 60-61). The
+     * word-83 bit-10 flag alone is not trusted: a device that fills
+     * words 100-103 is by definition 48-bit capable, and a 28-bit
+     * device leaves them zero. */
+    UINT64 s48 = (UINT64)id[100] | ((UINT64)id[101] << 16) |
+                 ((UINT64)id[102] << 32) | ((UINT64)id[103] << 48);
+    d->lba48   = s48 ? 1 : ((id[83] >> 10) & 1);
+    d->sectors = s48 ? s48 : ((UINT64)id[60] | ((UINT64)id[61] << 16));
+
+    /* a word-0-valid response with no model and no capacity means the
+     * DMA delivered little or nothing (seen once under QEMU/TCG: the
+     * buffer held only the 2 bytes 40 00). Report it - the port still
+     * works for reads, only the identity is lost. */
+    if (!d->model[0] || !d->sectors)
+        cprintf("[ahci] port%d IDENTIFY empty: id0=%04x id1=%04x "
+                "id60=%04x id100=%04x\n",
+                d->port, id[0], id[1], id[60], id[100]);
 
     mem_free_page((UINT64)(UINTN)id);
     return 0;
@@ -268,8 +307,15 @@ static int ahci_port_init(ahci_disk_t *d)
         ssts = ahci_rd(r + P_SSTS);
         if ((ssts & 0xFu) == 3)
             break;
-        if ((ssts & 0xFu) == 0 || time_us() - tw > 2000000)
-            return 0;               /* nothing attached / link never up */
+        /* DET==0: nothing attached - normal for empty ports, return
+         * at once so scanning them is free. DET 1/2: device detected,
+         * link still training - bounded 2 s wait. */
+        if ((ssts & 0xFu) == 0 || time_us() - tw > 2000000) {
+            if ((ssts & 0xFu) != 0)
+                cprintf("[ahci] port%d: link never up (ssts=%08x)\n",
+                        d->port, ssts);
+            return 0;
+        }
     }
 
     /* stop whatever engine state the firmware left running */
@@ -277,9 +323,13 @@ static int ahci_port_init(ahci_disk_t *d)
     if (cmd & (PCMD_START | PCMD_FISRX)) {
         ahci_wr(r + P_CMD, cmd & ~(PCMD_START | PCMD_FISRX));
         UINT64 t0 = time_us();
-        while (ahci_rd(r + P_CMD) & (PCMD_LIST_ON | PCMD_FIS_ON)) {
-            if (time_us() - t0 > 1000000)
+        UINT32 c;
+        while ((c = ahci_rd(r + P_CMD)) & (PCMD_LIST_ON | PCMD_FIS_ON)) {
+            if (time_us() - t0 > 1000000) {
+                cprintf("[ahci] port%d: engine stop timeout (cmd=%08x)\n",
+                        d->port, c);
                 return 0;           /* engine stuck */
+            }
         }
     }
 
@@ -306,10 +356,17 @@ static int ahci_port_init(ahci_disk_t *d)
     cmd |= PCMD_ICC_ACT | PCMD_FISRX | PCMD_START;
     ahci_wr(r + P_CMD, cmd);
     UINT64 t0 = time_us();
-    while ((ahci_rd(r + P_CMD) & (PCMD_LIST_ON | PCMD_FIS_ON)) !=
-           (PCMD_LIST_ON | PCMD_FIS_ON)) {
-        if (time_us() - t0 > 1000000)
+    UINT32 c;
+    for (;;) {
+        c = ahci_rd(r + P_CMD);
+        if ((c & (PCMD_LIST_ON | PCMD_FIS_ON)) ==
+            (PCMD_LIST_ON | PCMD_FIS_ON))
+            break;
+        if (time_us() - t0 > 1000000) {
+            cprintf("[ahci] port%d: engine start timeout (cmd=%08x)\n",
+                    d->port, c);
             goto fail;
+        }
     }
 
     ahci_wr(r + P_IS, 0xFFFFFFFFu);   /* clear stale completion bits */
@@ -317,16 +374,31 @@ static int ahci_port_init(ahci_disk_t *d)
     d->alive = 1;
 
     /* Probe LBA 0: a readable sector is what separates a real disk from
-     * an ATAPI device or a dead port. IDENTIFY is deferred - its PIO
-     * data-in phase is not implemented and would stall ~30 s per disk -
-     * so capacity comes from the GPT/MBR scan instead. */
+     * an ATAPI device or a dead port. */
     {
         UINT8 *probe = (UINT8 *)(UINTN)mem_alloc_pages(1);
         int rc = ahci_read(d, 0, 1, probe);
-        mem_free_page((UINT64)(UINTN)probe);
-        if (rc != 0)
+        if (rc != 0) {
+            /* On failure, snapshot the port so a command-path stall
+             * (engine up, command never completing) is distinguishable
+             * from a device that never answers: IS shows which completion
+             * or error bits latched, CMD the engine state, TFD/SIG the
+             * task-file and device-presence. */
+            cprintf("[ahci] port%d: probe read rc=%d is=%08x cmd=%08x "
+                    "tfd=%08x sig=%08x\n",
+                    d->port, rc, ahci_rd(r + P_IS), ahci_rd(r + P_CMD),
+                    ahci_rd(r + P_TFD), ahci_rd(r + P_SIG));
+            mem_free_page((UINT64)(UINTN)probe);
             goto fail;
+        }
+        mem_free_page((UINT64)(UINTN)probe);
     }
+
+    /* IDENTIFY DEVICE (v0.7): the port already proved itself with the
+     * probe read, so an IDENTIFY failure here is not fatal - it just
+     * leaves model/serial/capacity unknown and the GPT/MBR scan
+     * provides the capacity instead. */
+    ahci_identify(d);
     return 1;
 
 fail:
@@ -358,8 +430,9 @@ int ahci_init(void)
 
     if (g_ndisks)
         return g_ndisks;
-    if (!pci_find(0x01, 0x06, &bus, &dev, &func))
+    if (!pci_find(0x01, 0x06, &bus, &dev, &func)) {
         return 0;                           /* no AHCI controller */
+    }
 
     /* the ABAR is not always BAR0 (ICH10-style layouts put it in
      * BAR5 behind legacy I/O BARs) - take the first memory BAR */
@@ -408,76 +481,4 @@ int ahci_disk_count(void) { return g_ndisks; }
 ahci_disk_t *ahci_disk_at(int i)
 {
     return (i >= 0 && i < g_ndisks) ? &g_disks[i] : 0;
-}
-
-/* Diagnostic dump for the "no AHCI disks" case: every PCI device with
- * its class code (settles "config access broken" vs "class mismatch"),
- * then BAR, host registers and per-port state. */
-void ahci_diag(void)
-{
-    int shown = 0;
-
-    for (UINT32 b = 0; b < 256 && shown < 12; b++) {
-        for (UINT32 d = 0; d < 32 && shown < 12; d++) {
-            for (UINT32 f = 0; f < 8 && shown < 12; f++) {
-                UINT16 ven = pci_cfg16((UINT8)b, (UINT8)d, (UINT8)f, 0);
-                if (ven == 0xFFFF)
-                    continue;
-                UINT32 cls = pci_cfg32((UINT8)b, (UINT8)d, (UINT8)f, 0x08);
-                cprintf("  pci %02x:%02x.%x %04x:%04x cls=%06x\n",
-                        b, d, f, ven, pci_cfg16((UINT8)b, (UINT8)d, (UINT8)f, 2),
-                        cls);
-                shown++;
-            }
-        }
-    }
-    if (!shown) {
-        cprintf("  pci: no devices visible at all (config access broken?)\n");
-        return;
-    }
-
-    UINT8 bus = 0, dev = 0, func = 0;
-    if (!pci_find(0x01, 0x06, &bus, &dev, &func)) {
-        cprintf("  pci: no class 01/06 device on any bus\n");
-        return;
-    }
-    UINT16 ven = pci_cfg16(bus, dev, func, 0x00);
-    UINT16 did = pci_cfg16(bus, dev, func, 0x02);
-    cprintf("  pci: %04x:%04x at %02x:%02x.%x\n", ven, did, bus, dev, func);
-    for (int bar = 0; bar < 6; bar += 3)
-        cprintf("  bar%d=%08x bar%d=%08x bar%d=%08x\n",
-                bar,     pci_cfg32(bus, dev, func, (UINT8)(0x10 + bar * 4)),
-                bar + 1, pci_cfg32(bus, dev, func, (UINT8)(0x14 + bar * 4)),
-                bar + 2, pci_cfg32(bus, dev, func, (UINT8)(0x18 + bar * 4)));
-
-    int abar_bar = pci_first_mem_bar(bus, dev, func);
-    UINT64 abar   = abar_bar >= 0 ? pci_bar(bus, dev, func, abar_bar) : 0;
-    cprintf("  abar: bar%d phys %llx\n", abar_bar, (unsigned long long)abar);
-    if (!abar) {
-        cprintf("  no memory BAR assigned by firmware\n");
-        return;
-    }
-    if (!g_abar) {
-        cprintf("  (abar not mapped)\n");
-        return;
-    }
-
-    cprintf("  cap=%08x ctl=%08x is=%08x pi=%08x vs=%08x\n",
-            ahci_rd(g_abar + H_CAP), ahci_rd(g_abar + H_CTL),
-            ahci_rd(g_abar + H_IS),   ahci_rd(g_abar + H_PI),
-            ahci_rd(g_abar + H_VS));
-
-    UINT32 pi = ahci_rd(g_abar + H_PI);
-    if (!pi) {
-        UINT32 cap = ahci_rd(g_abar + H_CAP);
-        pi = (1u << ((cap & 0x1Fu) + 1)) - 1;
-    }
-    for (int p = 0; p < 30; p++) {
-        if (!(pi & (1u << p)))
-            continue;
-        volatile UINT8 *r = g_abar + 0x100 + p * 0x80;
-        cprintf("  port %d: ssts=%08x cmd=%08x sig=%08x is=%08x ci=%08x\n",
-                p, ahci_rd(r + P_SSTS), ahci_rd(r + P_CMD),
-                ahci_rd(r + P_SIG), ahci_rd(r + P_IS), ahci_rd(r + P_CI));
-    }
 }

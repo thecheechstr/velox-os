@@ -24,17 +24,6 @@ EFI_BOOT_SERVICES    *gBS;
 EFI_RUNTIME_SERVICES *gRT;
 EFI_HANDLE           gImageHandle;
 
-/* Boot trace: a one-word marker after each bring-up stage. Invaluable
- * for localising a silent hang - e.g. the serial-`flash` chain, where a
- * chained image used to die inside time_init with no output at all.
- * Set to 0 for a clean boot; keep at 1 while bring-up is in progress. */
-#define VELOX_BOOT_TRACE 1
-#if VELOX_BOOT_TRACE
-#define TRACE(stage) cprintf("[boot] " stage "\n")
-#else
-#define TRACE(stage) ((void)0)
-#endif
-
 EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st)
 {
     gImageHandle = image_handle;   /* kept for LoadImage (serial `flash`) */
@@ -47,18 +36,19 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st)
         panic("firmware did not provide a usable system table");
 
     console_init();
-    TRACE("console up");
 
-    /* Kill the firmware watchdog before it can fire. AMI (and some other
-     * firmware) arms a watchdog during boot - on this board it expires
-     * after ~5 minutes. Velox runs as a UEFI app and never calls
-     * ExitBootServices, so nothing else disables it; left armed, the
-     * firmware resets the machine every time it expires. Captured live:
-     * reboots locked to a 308-309 s period, silent (no Velox panic), and
-     * never seen under OVMF/QEMU because OVMF arms no watchdog. UEFI
-     * WatchdogTimeout == 0 disables the timer. */
+    /* Arm the firmware watchdog as a crash-recovery net. AMI (and some
+     * other firmware) arms a watchdog during boot - on this board it
+     * expires after ~5 minutes and resets the machine. Velox runs as a
+     * UEFI app and never calls ExitBootServices, so the timer stays
+     * under our control from here on: we keep it armed and the shell
+     * loop re-arms it about once a second (wdog_pet in shell.c), so a
+     * healthy system is never reset. If Velox hangs or triple-faults,
+     * the shell loop stops petting, the countdown expires after
+     * VELOX_WDT_SECS, and the firmware resets the box - an unattended
+     * crash recovers by itself. (WatchdogTimeout == 0 disables it.) */
     if (gBS->SetWatchdogTimer)
-        gBS->SetWatchdogTimer(0, 0, 0, NULL);
+        gBS->SetWatchdogTimer(VELOX_WDT_SECS, 0, 0, NULL);
 
     /* order matters: console first (we can report failures), then
      * hardware detection, then the trap layer - it owns the IDT and
@@ -67,15 +57,14 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st)
      * stubs early means any fault below is diagnosed instead of
      * triple-faulting - then calibration, then our page tables, then
      * execution moves to the higher half and the rest of bring-up
-     * continues there */
+     * continues there. The PIC handoff (traps_ticks_enable, which
+     * unmasks IRQ0) is deliberately NOT part of this sequence - in
+     * fact this build never calls it at all; see the comment at the
+     * shell in mm_after_switch() for why the tick stays off. */
     cpu_detect();
-    TRACE("cpu");
     traps_init();
-    TRACE("traps");
     time_init();
-    TRACE("time");
     mm_init();
-    TRACE("mm");
     mm_enter_highhalf(mm_high_delta());   /* never returns: mm_after_switch() */
 }
 
@@ -84,10 +73,8 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st)
  * the identity aliases of firmware structures */
 void mm_after_switch(void)
 {
-    TRACE("higher half");
     mem_init();
     kmalloc_init();
-    TRACE("mem/heap");
 
     {
         char title[48];
@@ -97,5 +84,20 @@ void mm_after_switch(void)
     }
 
     shell_init();
+
+    /* The 1 kHz tick stays OFF in this build. traps_ticks_enable()
+     * (8259A handoff + IRQ0 unmask + sti) is the one v0.7 addition
+     * the real AMI board cannot tolerate: with its tick live, polled
+     * serial RX corrupted on roughly half of all xfer frames, gfx mode
+     * switches glitched or hard-froze the machine, `reset` hung, and
+     * the shell died idle within minutes. A build identical in every
+     * other respect, with this single call removed, was clean on all
+     * four - xfer 8/8 first-try ACKs, the full gfxmode walk rendered
+     * correctly, reset rebooted, idle stable (A/B bisect, 2026-12-12).
+     * The tick was a precision nicety for `uptime`; time.c runs on
+     * the calibrated TSC clock instead, exactly as v0.6 did. Bring-up
+     * likewise stays interrupt-free, keeping the silent-boot-crash
+     * window of early v0.7 closed. traps.c keeps the handoff
+     * implementation for a board that tolerates it. */
     shell_loop();          /* never returns */
 }

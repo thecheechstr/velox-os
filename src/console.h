@@ -20,7 +20,7 @@ enum {
 #define ATTR_PANIC          ATTR(C_WHITE,  C_RED)
 #define ATTR_CURSOR         ATTR(C_BLACK,  C_WHITE)
 
-#define VELOX_TITLE         " VELOX OS 0.6 "
+#define VELOX_TITLE         " VELOX OS 0.7 "
 
 /* ------------------------------------------------------------------ */
 /* Backend interface.                                                   */

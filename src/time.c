@@ -58,10 +58,6 @@ static inline UINT8 pit_inb(UINT16 port)
  * on real hardware - a far better reference than a firmware timer. */
 #define PIT_GATE_HZ  1193182ULL
 
-/* bring-up diagnostic: dump the raw PIT-latch values of every
- * calibration sample to the console. Keep at 0 for shipping. */
-#define TIME_CAL_DEBUG 0
-
 /*
  * Calibrate the TSC against the PIT - no interrupts, no firmware
  * services, exact by construction.
@@ -122,10 +118,6 @@ static int pit_calibrate(void)
         if (!dt || !dc)
             continue;
         h = PIT_GATE_HZ * dt * 2 / dc;    /* mode 3 decrements by 2 per clock */
-#if TIME_CAL_DEBUG
-        cprintf("[time] pit sample %d: c1=%u c2=%u dt=%llu dc=%llu -> %llu MHz\n",
-                i, (unsigned)c1, (unsigned)c2, dt, dc, h / 1000000ULL);
-#endif
         if (h < 50000000ULL || h > 10000000000ULL)
             continue;                     /* implausible: skip sample */
         hz[n++] = h;
