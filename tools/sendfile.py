@@ -114,8 +114,8 @@ def wait_ack(link, timeout=2.0):
     return None
 
 
-def send_file(link, path, trigger=True, ready_timeout=8.0, watch=6.0,
-              probe=False):
+def send_file(link, path, trigger=True, cmd="flash", ready_timeout=8.0,
+              watch=6.0, probe=False, trigger_delay=0.0):
     with open(path, "rb") as f:
         data = f.read()
     total = len(data)
@@ -129,7 +129,14 @@ def send_file(link, path, trigger=True, ready_timeout=8.0, watch=6.0,
 
     # --- trigger + wait for the READY marker -------------------------
     if trigger:
-        link.write(b"flash\r\n")
+        if trigger_delay > 0:
+            # real-machine serial RX drops chars at speed: send the
+            # trigger one char at a time (the guest echoes each back)
+            for ch in (cmd + "\r\n").encode():
+                link.write(bytes([ch]))
+                time.sleep(trigger_delay)
+        else:
+            link.write((cmd + "\r\n").encode())
     t0 = time.time()
     buf = b""
     ready = False
@@ -231,6 +238,13 @@ def main():
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--no-trigger", action="store_true",
                     help="do not send 'flash' (you already typed it)")
+    ap.add_argument("--cmd", default="flash",
+                    help="guest command that triggers the receive "
+                         "(default: flash; e.g. 'bootk serial')")
+    ap.add_argument("--trigger-delay", type=float, default=0.0,
+                    help="seconds between trigger characters - the real "
+                         "machine's serial RX drops chars at speed, so "
+                         "send critical commands char-at-a-time (try 0.04)")
     ap.add_argument("--ready-timeout", type=float, default=8.0)
     ap.add_argument("--watch", type=float, default=6.0,
                     help="seconds to watch for the new banner after EOF")
@@ -257,8 +271,9 @@ def main():
 
     try:
         ok = send_file(link, args.file, trigger=not args.no_trigger,
-                       ready_timeout=args.ready_timeout, watch=args.watch,
-                       probe=args.probe)
+                       cmd=args.cmd, ready_timeout=args.ready_timeout,
+                       watch=args.watch, probe=args.probe,
+                       trigger_delay=args.trigger_delay)
     finally:
         link.close()
     sys.exit(0 if ok else 1)

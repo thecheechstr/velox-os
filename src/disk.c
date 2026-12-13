@@ -30,11 +30,11 @@ static UINT64 ld64(const UINT8 *p)
     return (UINT64)ld32(p) | ((UINT64)ld32(p + 4) << 32);
 }
 
-/* EFI System Partition GUID (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7),
- * little-endian layout as stored in the GPT */
-static const UINT8 g_esp_guid[16] = {
-    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
-    0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+/* ESP type GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B), little-endian
+ * layout as stored in the GPT - the same constant gpt.c writes */
+static const UINT8 g_esp_type[16] = {
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 };
 
 static void gpt_name_ascii(char *dst, UINTN dsize, const UINT8 *utf16)
@@ -83,6 +83,8 @@ static void scan_gpt(int disk_i, disk_t *d, UINT8 *b1)
         if (empty)
             continue;                       /* unused slot */
 
+        /* entry layout: TypeGUID@0x00, UniqueGUID@0x10, StartLBA@0x20,
+         * EndLBA@0x28, Attributes@0x30, Name@0x38 (UTF-16LE, 72 B) */
         UINT64 start = ld64(en + 0x20);
         UINT64 end   = ld64(en + 0x28);
         disk_part_t *p = &d->parts[d->nparts++];
@@ -92,9 +94,9 @@ static void scan_gpt(int disk_i, disk_t *d, UINT8 *b1)
         p->type      = 0;
         p->gpt       = 1;
         p->fat       = 0;
-        gpt_name_ascii(p->label, sizeof(p->label), en + 0x30);
-        if (velox_memcmp(en, g_esp_guid, 16) == 0 && !p->label[0])
-            velox_memcpy(p->label, "EFI System Partition", 20);
+        gpt_name_ascii(p->label, sizeof(p->label), en + 0x38);
+        if (velox_memcmp(en, g_esp_type, 16) == 0 && !p->label[0])
+            velox_memcpy(p->label, "EFI System Partition", 21);
     }
     mem_free_page((UINT64)(UINTN)tab);
 }
@@ -142,6 +144,7 @@ int disk_init(void)
         return g_ndisks;
     g_init_done = 1;
 
+
     int n = ahci_init();
     for (int i = 0; i < n && g_ndisks < DISK_MAX; i++) {
         ahci_disk_t *ad = ahci_disk_at(i);
@@ -177,6 +180,12 @@ int disk_init(void)
 
 int disk_count(void) { return g_ndisks; }
 
+/* Has the disk layer run in this boot instance? Once it has, Velox's
+ * AHCI driver has reprogrammed the shared controller and the
+ * firmware's block-IO writes can silently vanish (see the gpt.c file
+ * header) - fdisk warns instead of pretending the write will land. */
+int disk_started(void) { return g_init_done; }
+
 disk_t *disk_at(int i)
 {
     return (i >= 0 && i < g_ndisks) ? &g_disks[i] : 0;
@@ -195,6 +204,19 @@ int disk_read(int disk_i, UINT64 lba, UINT32 n, void *buf)
     return ahci_read(ad, lba, n, buf);
 }
 
+int disk_write(int disk_i, UINT64 lba, UINT32 n, const void *buf)
+{
+    disk_t *d = disk_at(disk_i);
+    ahci_disk_t *ad;
+
+    if (!d || !d->usable)
+        return -1;
+    ad = ahci_disk_at(d->ahci_idx);
+    if (!ad)
+        return -1;
+    return ahci_write(ad, lba, n, buf);
+}
+
 int disk_read_part(int disk_i, int part_i, UINT64 rel_lba,
                    UINT32 n, void *buf)
 {
@@ -203,6 +225,37 @@ int disk_read_part(int disk_i, int part_i, UINT64 rel_lba,
     if (!d || part_i < 0 || part_i >= d->nparts)
         return -1;
     return disk_read(disk_i, d->parts[part_i].start_lba + rel_lba, n, buf);
+}
+
+/* Re-read the on-disk tables for one disk and rebuild its cached
+ * partition list (used after fdisk rewrites the layout) */
+int disk_rescan(int disk_i)
+{
+    disk_t *d = disk_at(disk_i);
+    UINT8 *b0, *b1;
+
+    if (!d || !d->usable)
+        return -1;
+
+    velox_memset(d->parts, 0, sizeof(d->parts));
+    d->nparts = 0;
+    d->gpt    = 0;
+
+    b0 = (UINT8 *)(UINTN)mem_alloc_pages(1);
+    b1 = (UINT8 *)(UINTN)mem_alloc_pages(1);
+    int rc1 = disk_read(disk_i, 1, 1, b1);
+    int rc0 = disk_read(disk_i, 0, 1, b0);
+    if (rc1 == 0 && velox_memcmp(b1, "EFI PART", 8) == 0) {
+        d->gpt = 1;
+        scan_gpt(disk_i, d, b1);
+    } else if (rc0 == 0) {
+        scan_mbr(d, b0);
+    }
+    mem_free_page((UINT64)(UINTN)b0);
+    mem_free_page((UINT64)(UINTN)b1);
+
+    probe_fat(d);
+    return 0;
 }
 
 int disk_default_fat_part(int *disk_out, int *part_out)

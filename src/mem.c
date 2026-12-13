@@ -11,6 +11,7 @@
 #include "printf.h"
 #include "mm.h"
 #include "string.h"
+#include "handoff.h"
 
 #define PMM_MAX_BYTES  (8ULL << 30)                 /* managed window */
 #define PMM_MIN_BYTES  (2ULL << 20)                 /* skip the guard hole */
@@ -149,6 +150,26 @@ static UINT64 mem_walk_once(void)
     return managed_pages;
 }
 
+/* Reserve [phys, phys+bytes) in the PMM: mark every page used so no
+ * allocation can ever hand it out (v1.0: the preloader writes the
+ * kernel image and the handoff page there directly, outside the
+ * allocator; see handoff.h). Pages the walk already marked used (the
+ * bitmap starts fully used) are left alone - no double accounting. */
+static void mem_reserve(UINT64 phys, UINT64 bytes)
+{
+    UINT64 i0 = phys >> PAGE_SHIFT;
+    UINT64 i1 = (phys + bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+    if (i1 > PMM_MAX_PAGES)
+        i1 = PMM_MAX_PAGES;
+    for (UINT64 i = i0; i < i1; i++) {
+        if (!bit_test(i)) {
+            bit_set(i, 1);
+            free_pages--;
+        }
+    }
+}
+
 void mem_init(void)
 {
     /* A valid firmware map always reports conventional RAM above 2 MiB,
@@ -161,8 +182,14 @@ void mem_init(void)
     for (int attempt = 0; ; attempt++) {
         UINT64 usable = mem_walk_once();
 
-        if (usable > 0)
+        if (usable > 0) {
+            /* v1.0: keep the preloader->kernel handoff region and the
+             * kernel load window out of the allocator forever */
+            mem_reserve(VELOX_HANDOFF_PHYS,
+                        VELOX_HANDOFF_PAGES * PAGE_SIZE);
+            mem_reserve(VELOX_KERNEL_PHYS, VELOX_KERNEL_MAX);
             return;
+        }
         if (attempt >= 2)
             panic("no usable memory found in firmware memory map");
         cprintf("[mem] attempt %d: firmware map yielded no usable memory"

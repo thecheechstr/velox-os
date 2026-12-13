@@ -161,3 +161,20 @@ mm_enter_highhalf:
     lea    mm_after_switch(%rip), %rax
     add    %rcx, %rax
     jmp    *%rax
+
+/* ------------------------------------------------------------------ */
+/* v1.0 handoff jump (bootk)                                           */
+/* ------------------------------------------------------------------ */
+
+/* void bootk_jump(UINT64 entry, UINT64 arg): the one-way handoff to
+ * the flat-binary kernel. The preloader is Microsoft x64 (arguments in
+ * RCX and RDX); the kernel is SysV and takes its first argument - the
+ * handoff page's physical address - in RDI, so the stub converts and
+ * jumps. Interrupts are masked here: the kernel starts with IF=0.
+ * Pure asm, no prologue: the stack is untouched (the kernel switches
+ * to its own static stack immediately). Never returns. */
+    .globl bootk_jump
+bootk_jump:
+    cli
+    mov  %rdx, %rdi
+    jmp  *%rcx

@@ -90,6 +90,7 @@
 /* ---- command layer ---- */
 #define FIS_REG_H2D      0x27
 #define CMD_READ_DMA_EXT 0x25     /* 48-bit LBA DMA read */
+#define CMD_WRITE_DMA_EXT 0x35    /* 48-bit LBA DMA write */
 #define CMD_IDENTIFY     0xEC
 #define DEV_LBA          0x40     /* device register: LBA mode, master */
 
@@ -123,10 +124,65 @@ static inline void ahci_wr(volatile UINT8 *p, UINT32 v)
     *(volatile UINT32 *)p = v;
 }
 
+/* port-state snapshot on a command failure (diagnostics): which stage
+ * of the engine the port is in when the command died */
+static void ahci_dump_fail(const ahci_disk_t *d, UINT8 cmd_code,
+                           UINT64 lba, const char *what)
+{
+    volatile UINT8 *r = d->regs;
+    cprintf("[ahci] port%d cmd %02x lba %llx %s: IS %08x CMD %08x "
+            "TFD %08x SERR %08x SSTS %08x\n",
+            d->port, cmd_code, (unsigned long long)lba, what,
+            ahci_rd(r + P_IS), ahci_rd(r + P_CMD), ahci_rd(r + P_TFD),
+            ahci_rd(r + P_SERR), ahci_rd(r + P_SSTS));
+}
+
 #define AHCI_MAX_DISKS 8
 static ahci_disk_t g_disks[AHCI_MAX_DISKS];
 static int         g_ndisks;
 static volatile UINT8 *g_abar;
+
+/* Stop and restart the port engine, clear the latched completion bits
+ * and zero the FIS receive buffer. Recovers a clean command/FIS engine
+ * after a command was abandoned mid-transfer: a device that answers a
+ * DMA-oriented poll with a FIS the poll can never complete (a PIO Setup
+ * FIS for IDENTIFY, say) can leave the receive pointer stuck, so every
+ * later command then times out with IS=0 while the device waits on a
+ * DMA handshake that never arrives. The CLB/FIS base registers are
+ * untouched, so the port is ready for the next command. Each wait is
+ * bounded (~1 s): a wedged engine cannot be made worse by this. */
+static void ahci_engine_reset(ahci_disk_t *d)
+{
+    volatile UINT8 *r = d->regs;
+    UINT32 cmd, c;
+    UINT64 t0;
+
+    cmd = ahci_rd(r + P_CMD);
+    if (cmd & (PCMD_START | PCMD_FISRX)) {
+        ahci_wr(r + P_CMD, cmd & ~(PCMD_START | PCMD_FISRX));
+        t0 = time_us();
+        while ((c = ahci_rd(r + P_CMD)) & (PCMD_LIST_ON | PCMD_FIS_ON)) {
+            if (time_us() - t0 > 1000000)
+                break;
+        }
+    }
+    velox_memset(d->fis_va, 0, 4096);   /* engine down: no RX race */
+    /* same start recipe as port_init: fresh ICC state, no link PM */
+    cmd = ahci_rd(r + P_CMD);
+    cmd &= ~(PCMD_ICC_MASK | PCMD_ASP | PCMD_ALPE);
+    cmd |= PCMD_ICC_ACT | PCMD_FISRX | PCMD_START;
+    ahci_wr(r + P_CMD, cmd);
+    t0 = time_us();
+    for (;;) {
+        c = ahci_rd(r + P_CMD);
+        if ((c & (PCMD_LIST_ON | PCMD_FIS_ON)) ==
+            (PCMD_LIST_ON | PCMD_FIS_ON))
+            break;
+        if (time_us() - t0 > 1000000)
+            break;
+    }
+    ahci_wr(r + P_IS, 0xFFFFFFFFu);
+}
 
 /* Issue one command through slot 0 and poll for completion.
  * rc: 0 ok; -2 timeout; < -2 packed status/error from the D2H FIS. */
@@ -183,9 +239,13 @@ static int ahci_cmd(ahci_disk_t *d, UINT8 cmd_code, UINT64 lba,
         if (is & PIS_DONE_MASK)
             break;
         if (time_us() - t0 > CMD_TIMEOUT) {
-            /* non-destructive: leave the engine running so a later
-             * command can still be attempted (the port_init fail path
-             * does the real engine stop + cleanup) */
+            ahci_dump_fail(d, cmd_code, lba, "timeout");
+            /* Abandoned mid-flight: a device that answers this poll
+             * with a FIS it can never complete (a PIO Setup FIS for
+             * IDENTIFY) can leave the receive pointer stuck, wedging
+             * every later command (IS stays 0 while the device waits
+             * on a DMA handshake). Recover a clean engine. */
+            ahci_engine_reset(d);
             return -2;
         }
     }
@@ -195,22 +255,28 @@ static int ahci_cmd(ahci_disk_t *d, UINT8 cmd_code, UINT64 lba,
      * shows up here (HBDS/HBFS), NOT as a task-file error. Checking only
      * TFES + the D2H status byte would let a bus error fall through to a
      * false "success" with no data in the buffer. */
-    if (is & (PIS_IFERR | PIS_HBFS | PIS_HBDS | PIS_OFS))
+    if (is & (PIS_IFERR | PIS_HBFS | PIS_HBDS | PIS_OFS)) {
+        ahci_dump_fail(d, cmd_code, lba, "bus err");
         return -3;
+    }
     UINT8 status = d2h[2], error = d2h[3];
-    if ((is & PIS_TFES) || (status & 0x01))
+    if ((is & PIS_TFES) || (status & 0x01)) {
+        ahci_dump_fail(d, cmd_code, lba, "task err");
         return -(1 + status + (error << 8));
+    }
     return 0;
 }
 
 /* IDENTIFY DEVICE: model/firmware/serial strings are stored byte
  * swapped inside each 16-bit word (char i lives at base + (i^1)).
  *
- * The command is a PIO data-in in the ATA sense, but over AHCI the
- * HBA performs the transfer as a DMA write into the PRDT buffer -
- * the same command path as a read, completed by the D2H register
- * FIS (verified against the QEMU AHCI/IDE models and the spec's
- * PIO data-in handling). No PIO Setup FIS exchange is involved. */
+ * The command is a PIO data-in in the ATA sense. QEMU's AHCI/IDE models
+ * complete it as a DMA write into the PRDT buffer (the same path as a
+ * read, finished by the D2H register FIS), which is what this poll
+ * waits for. The test machine's drive instead answers with a PIO Setup
+ * FIS and streams Data FISes - a transfer this DMA-oriented poll cannot
+ * complete, so it runs to the timeout, and ahci_cmd's timeout path then
+ * resets the engine (ahci_engine_reset) so the port is left clean. */
 static void id_trim(char *s)
 {
     UINTN n = velox_strlen(s);
@@ -282,6 +348,32 @@ int ahci_read(ahci_disk_t *d, UINT64 lba, UINT32 sectors, void *buf)
     while (sectors) {
         UINT32 n = sectors > 256 ? 256 : sectors;   /* 128 KiB per cmd */
         int rc = ahci_cmd(d, CMD_READ_DMA_EXT, lba, n, p, n * 512u);
+        if (rc != 0)
+            return rc;
+        lba += n;
+        p   += (UINT64)n * 512u;
+        sectors -= n;
+    }
+    return 0;
+}
+
+/* Write `sectors` 512 B sectors at `lba` from buf. The mirror of
+ * ahci_read: the same command layer (the H2D FIS and PRDT are
+ * identical; only the command code differs) - the HBA DMA-reads the
+ * PRDT buffer and writes it to the device. x86 DMA is cache-coherent,
+ * so the buffer needs no flush. buf must be a physically contiguous
+ * mem_alloc_pages buffer (one physical run in the PRDT). 0 on success,
+ * <0 on error/timeout. */
+int ahci_write(ahci_disk_t *d, UINT64 lba, UINT32 sectors, const void *buf)
+{
+    if (!d->alive)
+        return -1;
+    const UINT8 *p = (const UINT8 *)buf;
+
+    while (sectors) {
+        UINT32 n = sectors > 256 ? 256 : sectors;   /* 128 KiB per cmd */
+        int rc = ahci_cmd(d, CMD_WRITE_DMA_EXT, lba, n, (void *)p,
+                          n * 512u);
         if (rc != 0)
             return rc;
         lba += n;
@@ -481,4 +573,45 @@ int ahci_disk_count(void) { return g_ndisks; }
 ahci_disk_t *ahci_disk_at(int i)
 {
     return (i >= 0 && i < g_ndisks) ? &g_disks[i] : 0;
+}
+
+/* Stop every port engine on the controller: the handoff side of the
+ * "engines run under us" contract (see the file header). Called at
+ * the point of no return (bootk), right before ExitBootServices -
+ * after that the kernel owns the machine and a bus-mastering engine
+ * with a stale command list is a hazard, not a feature. A timed-out
+ * command (rc = -2) deliberately leaves the engine running, so this
+ * is also what cleans up after the port0 IDENTIFY quirk. */
+int ahci_quiesce(void)
+{
+    if (!g_abar)
+        return 0;
+
+    UINT32 pi = ahci_rd(g_abar + H_PI);
+    if (!pi) {                              /* pre-AHI-1.3: derive from CAP */
+        UINT32 cap = ahci_rd(g_abar + H_CAP);
+        pi = (1u << ((cap & 0x1Fu) + 1)) - 1;
+    }
+
+    int stopped = 0;
+    for (int p = 0; p < 30; p++) {
+        if (!(pi & (1u << p)))
+            continue;
+        volatile UINT8 *r = g_abar + 0x100 + p * 0x80;
+        UINT32 cmd = ahci_rd(r + P_CMD);
+        if (!(cmd & (PCMD_START | PCMD_FISRX)))
+            continue;                       /* engine already off */
+        ahci_wr(r + P_CMD, cmd & ~(PCMD_START | PCMD_FISRX));
+        UINT64 t0 = time_us();
+        while (ahci_rd(r + P_CMD) & (PCMD_LIST_ON | PCMD_FIS_ON)) {
+            if (time_us() - t0 > 1000000) {
+                cprintf("[ahci] quiesce: port%d engine stuck (cmd=%08x)\n",
+                        p, ahci_rd(r + P_CMD));
+                break;
+            }
+        }
+        ahci_wr(r + P_CI, 0);               /* drop any held command */
+        stopped++;
+    }
+    return stopped;
 }

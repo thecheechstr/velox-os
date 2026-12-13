@@ -20,7 +20,7 @@ UEFI gives Velox, for free and without a single hardware driver:
   the TSC alone, exactly as v0.6 did
 - **Reset** — `ResetSystem()`
 
-The whole OS is ~7,700 lines of C and assembly, zero dependencies.
+The whole OS is ~10,000 lines of C and assembly, zero dependencies.
 v0.6 adds read-only storage: an AHCI driver, GPT/MBR partition scans
 and a FAT16/32 reader, surfaced as the `disk`, `ls` and `cat` shell
 commands — validated on real hardware against a 1 TB GPT disk.
@@ -29,7 +29,14 @@ crash-recovery net, GOP mode-switch validation, FAT12, volume
 selection, IDENTIFY DEVICE, and serial hot-load (`flash`/`flashdisk`):
 a new image can be received over the serial cable and run from RAM —
 or written to the boot ESP — without touching the machine physically
-(host side: `sendfile.py` / `flashdisk-send.py` in the repo root).
+(host side: `sendfile.py`, `flashdisk-send.py` and `putk-send.py` in
+`tools/`).
+v1.0 splits the system into a firmware-aware preloader and a
+firmware-free flat-binary kernel: `bootk` verifies the handoff, fills
+a `VLXH` handoff page, calls ExitBootServices and jumps (see the
+v1.0 section below). `putk` receives a kernel image over serial and
+persists it to the boot ESPs as `\KERNEL.BIN`; `fdisk` writes a
+complete GPT through the firmware's own block-IO services.
 
 ## Building
 
@@ -91,14 +98,19 @@ qemu-system-x86_64 -machine q35 \
 | `keys`      | show last raw key codes (scan/unicode)               |
 | `traps`     | IDT/GDT ownership and PIT tick status                |
 | `mm`        | page tables and higher-half layout                   |
-| `fault`     | trigger a CPU exception (ud2/div/gp/null/ro)         |
+| `fault`     | CPU exception test (ud2/div/gp/ro); `null` explains the disabled NULL guard |
 | `gfxmode`   | list GOP modes / switch to mode n                    |
 | `disk`      | disks, partitions and FAT volumes                    |
+| `fdisk [d]` | write a GPT via firmware block IO (AHCI fallback): 512 MiB ESP + raw data (destructive) |
+| `wipe [d]`  | zero-fill the whole disk via firmware block IO, verified chunk by chunk (destructive; `q` aborts) |
+| `format [d]`| FAT32-format the fixed ESP region + seed a placeholder `\EFI\BOOT\BOOTX64.EFI` (destructive) |
 | `ls [d:p] [path]` | list a directory of a FAT volume (default: first) |
 | `cat [d:p] <path>` | print a file from a FAT volume (default: first) |
 | `flash`     | receive an image over serial and run it (RAM-only)   |
 | `flashdisk` | receive, write to the boot ESP, then run it          |
-| `reset`     | warm reboot via UEFI ResetSystem                     |
+| `putk`      | receive a kernel image over serial, save as `\KERNEL.BIN` on the ESPs |
+| `bootk [serial]` | hand off to the flat-binary kernel (one-way)    |
+| `reset`     | warm reboot via UEFI ResetSystem (`reboot` alias)    |
 | `halt`      | stop the CPU                                         |
 
 ### Line editing
@@ -154,9 +166,113 @@ interrupt handling — reliability first):
   string when IDENTIFY provided one), `ls` lists a directory, `cat`
   streams a file (1 MiB cap, non-printables shown as `.`).
 
-What is still *not* in v0.7: disk writes (the ESP is only written by
-the `flashdisk` debug aid, through the firmware's FAT protocol) and
-NVMe.
+What is still *not* in v0.7: NVMe. Disk writes arrived with v1.0:
+`fdisk` writes whole sectors through the firmware's BlockIO protocol
+(primary) or Velox's own AHCI path (fallback), while `flashdisk`/`putk`
+write files through the firmware's FAT protocol.
+
+## v1.0 — preloader/kernel split (M1)
+
+v1.0 takes the shape every real UEFI OS uses: a firmware-aware
+**preloader** (v0.7 — everything that needs the firmware) and a
+firmware-free **flat-binary kernel** that owns the machine outright.
+The `bootk` command is the one-way door between them.
+
+- **`bootk`** (`src/bootk.c`): loads a kernel image — from the FAT
+  volume (`/VELOX/KERNEL.BIN` or `/KERNEL.BIN`, the disk path) or over
+  the serial tap (`bootk serial`) — into the reserved kernel window,
+  then runs every check that can still abort back to the shell (size,
+  overlap with the preloader image, identity mapping, write/readback
+  probe, conventional-RAM fit), fills the handoff page, disarms the
+  firmware watchdog, calls ExitBootServices (retrying over map-key
+  churn) and jumps. Everything abortable happens while Boot Services
+  are alive; only the E82S call and the jump are irreversible.
+- **Handoff contract** (`src/handoff.h`, shared verbatim by both
+  sides so the layout cannot drift): a 16-page region at 0x3F0000
+  ending exactly at the kernel window at 0x400000. A `VLXH v1` header
+  — magic, version, the verbatim firmware memory map, framebuffer,
+  calibrated TSC, firmware identity, kernel size — is followed
+  in-place by the descriptor array. The jump passes RDI = the handoff
+  page's physical address; the kernel starts with IF=0 in 64-bit flat
+  segments on the preloader's page tables (identity + higher-half,
+  both inherited).
+- **AHCI quiesce**: the disk path's first command can time out (the
+  port0 IDENTIFY quirk) and deliberately leaves the engine running; a
+  bus-mastering engine surviving ExitBootServices can still DMA into
+  host memory, which a bare-metal kernel has no firmware to stop.
+  `ahci_quiesce()` stops every port engine at the point of no return
+  (while the watchdog is still armed). Without it the kernel was
+  silent after the jump on the real board — this was the fix.
+- **Kernel M1** (`kern/`): a flat binary linked at 0x400000
+  (`kern/link.ld`), entered through an assembly stub that zeroes .bss
+  and switches to the kernel's own static stack (`kern/entry.S`), then
+  `kmain` validates the handoff, reports it over a standalone polled
+  16550 driver (`kern/kser.c` — no shared code with the preloader),
+  and halts. M2 adds the interactive kernel (PMM rebuild, gfx, input).
+- **Disk tooling** (`src/gpt.c`): `fdisk`, which builds a complete GPT
+  from scratch: protective MBR, primary header + 128-entry array at the
+  front, backup header + array at the back. The layout is fixed — a
+  512 MiB ESP at LBA 2048 and a raw data partition filling the rest of
+  the usable area — with fixed disk and partition GUIDs, so re-runs are
+  byte-identical. Every area is read back and compared after writing
+  (a sentinel fill catches a readback that "succeeds" without touching
+  the buffer), and the table is only announced once all five areas
+  verify. Like `flashdisk`, `fdisk` confirms on the serial tap before
+  touching anything. CRC-32 and the generated bytes are verified
+  offline against `sgdisk`, and end-to-end under QEMU: the guest's
+  `fdisk` run produces a table byte-identical to the offline reference
+  (sgdisk-accepted; all script checks pass).
+- **Clean-disk flow** (`src/wipe.c`, `src/format.c`): `wipe` zero-fills
+  the whole disk through firmware block IO in 1 MiB chunks, each one
+  written, flushed and read back against a sentinel before the next —
+  progress and MiB/s every GiB, `q` aborts between chunks, and the
+  watchdog is petted internally. `format` then writes a standard FAT32
+  volume over the fixed ESP region — boot sector, FSInfo, backup boot
+  record, dual FATs — with a layout verified field-for-field against
+  `mkfs.fat -F32`, plus a small placeholder `\EFI\BOOT\BOOTX64.EFI`
+  file (one real cluster — the firmware's FAT driver rejects a 0-byte
+  entry and refuses to mount the volume, found by the QEMU gate) so
+  `flashdisk`/`putk` recognise the fresh volume. `format` writes
+  structure only (the data region is untouched), so the clean-disk flow
+  is always `wipe` → `fdisk` → `format` → `reset` → `flashdisk`, all on
+  a disk-untouched boot instance. The reset is load-bearing: the
+  firmware enumerates partitions at boot, so the GPT `fdisk` wrote is
+  only visible to the firmware's file protocols (and hence to
+  `flashdisk`'s volume scan) after a reboot.
+- **UEFI-phase write policy**: the UEFI-phase disk writes (`fdisk`,
+  `wipe`, `format`) go through the firmware's own
+  BlockIO protocol whenever a whole-disk handle exists
+  (`gpt_fw_create`, `wipe_disk`, `format_esp` — the shared transport in
+  `src/fwio.c`); Velox's AHCI write path (`ahci_write`,
+  `disk_write` — the read path's mirror) is the fallback for when no
+  firmware handle exists (`fdisk` only). Two hardware facts drive this. First, the
+  real machine's drive stalls the AHCI DMA-write path (WRITE DMA EXT
+  dies in BSY+DRQ, PxSERR DIAG_H — a data-FIS transmission error the
+  HBA does not retry) while the firmware driver writes the same media
+  fine. Second, sharing the controller is fatal in the other
+  direction: once Velox's `disk_init` has reprogrammed the AHCI
+  engine, the firmware's writes silently vanish (verified on QEMU:
+  the same writes land when the controller has not been touched) — so
+  `fdisk` never runs `disk_init` when a firmware handle exists — and
+  `wipe`/`format` have no AHCI path at all. Table
+  buffers are firmware-owned (`gBS->AllocatePool`, the same pattern
+  `flashdisk` uses) so the firmware's block-IO driver can never hand
+  them out to itself mid-write. The firmware path also needs an
+  untouched AHCI engine: if a disk command (`disk`, `ls`, `cat`) already
+  ran in this boot instance, Velox's `disk_init` has reprogrammed the
+  shared controller and the firmware's writes may silently vanish —
+  `fdisk` warns in that case and points at `reset` first; the
+  readback verify (with its sentinel fill) is the backstop. (`wipe`
+  and `format` share the warning; they have no AHCI fallback at all.)
+  Verified on
+  the real i5-2400 board (2026-12-13): the full table went out through
+  AMI's BlockIO, every readback verified, and Velox's AHCI read path
+  then listed the new layout with the old ESP contents intact.
+
+Verified on the real i5-2400 / AMI board (2026-12-12): `bootk` from
+the disk path and `bootk serial` both reach the kernel banner, and a
+cold boot — firmware loads the persisted preloader from USB, `bootk`
+reads the kernel from the disk ESP — hands off end to end.
 
 ## Architecture
 
@@ -180,10 +296,20 @@ src/
   mm.h        paging API (mm_init, mm_enter_highhalf, accessors)
   mm.c        virtual memory: page-table copy + higher-half window
   pci.c       PCI config access (legacy 0xCF8/0xCFC) + device scan
-  ahci.c      AHCI driver: polling, DMA reads only
+  ahci.c      AHCI driver: polling, DMA reads + writes
   disk.c      disk registry, GPT/MBR scans, FAT mount probes
+  gpt.c       v1.0: GPT creation (fdisk): CRC-32 + table building,
+              firmware BlockIO (primary) / AHCI (fallback) writes
+  fwio.c      shared firmware BlockIO transport: handle matching,
+              write + flush + sentinel readback (fdisk/wipe/format)
+  wipe.c      v1.0: whole-disk zero-fill (wipe): verified 1 MiB
+              chunks, progress + MiB/s, 'q' abort, internal WDT pet
+  format.c    v1.0: FAT32 ESP formatter (format): mkfs.fat-compatible
+              layout + placeholder \EFI\BOOT\BOOTX64.EFI file
   fat.c       FAT16/32 reader (LFN, case-insensitive paths)
-  xfer.c      serial file transfer + flash/flashdisk hot-load
+  xfer.c      serial file transfer + flash/flashdisk/putk hot-load
+  bootk.c     v1.0: hand off to the flat-binary kernel (E82S + jump)
+  handoff.h   v1.0: preloader/kernel handoff contract (shared verbatim)
   cpu.c       CPUID identification
   time.c      TSC timing, calibrated via firmware timer event
   traps.c     IDT/GDT ownership, IST stacks, exception diagnostics,
@@ -192,8 +318,17 @@ src/
   printf.c    freestanding formatted output
   string.c    freestanding string/memory routines
   panic.c     fatal-error handler
+kern/
+  entry.S     kernel entry: zero .bss, switch to the kernel stack
+  main.c      kmain: validate the handoff, report it, halt (M1)
+  kser.c      standalone polled 16550 driver (no shared code)
+  link.ld     flat-binary linker script (load at 0x400000)
 tools/
-  gen_font.py generates src/font.h from a TrueType font (PIL)
+  gen_font.py       generates src/font.h from a TrueType font (PIL)
+  sendfile.py       host side of `flash`: serial file transfer
+  flashdisk-send.py host side of `flashdisk`: transfer + ESP persist
+  putk-send.py      host side of `putk`: transfer + \KERNEL.BIN persist
+  bootk-watch.py    serial watcher for kernel handoff runs
 ```
 
 ### Design notes
@@ -269,13 +404,16 @@ tools/
   guard turned every keypress into a #PF. OVMF's pure-UEFI keyboard driver
   never touches low memory, which is why this never showed under emulation;
   real-hardware reliability wins.
-- **Storage I/O (v0.6).** Every DMA buffer comes from the page
+- **Storage I/O (v0.6).** Every Velox-DMA buffer comes from the page
   allocator (physically contiguous, identity-mapped); static/.bss
-  buffers are CPU-only scratch and never touch the bus. Reads are
-  probe-first: a volume is only trusted after a real read succeeds,
-  because an empty or missing disk must look empty, not corrupt.
-  `cat` streams through a 128 KiB bounce buffer with a 1 MiB cap so a
-  huge or binary file can never flood the console or the stack.
+  buffers are CPU-only scratch and never touch the bus. (The one
+  exception: `fdisk`'s firmware-transport buffers are
+  `gBS->AllocatePool` pages — owned by the firmware's driver, not
+  Velox's.) Reads are probe-first: a volume is only trusted after a
+  real read succeeds, because an empty or missing disk must look
+  empty, not corrupt. `cat` streams through a 128 KiB bounce buffer
+  with a 1 MiB cap so a huge or binary file can never flood the
+  console or the stack.
 - **Serial backpressure (v0.6).** A serial terminal that stops reading
   eventually fills the far end of the link; the UART then refuses
   writes. Velox treats this as normal: a bounded spin, then the
@@ -295,7 +433,11 @@ Velox picks its console at boot, in this order:
   (`src/font.h`, generated by `tools/gen_font.py` from DejaVu Sans
   Mono). The boot mode is chosen from the monitor's EDID preferred
   timing when available, instead of trusting whatever mode the
-  firmware happened to leave on. Pixel formats RGBX, BGRX and
+  firmware happened to leave on. The EDID lookup scans the whole handle
+   database, because firmware often installs it on a GPU child handle
+   rather than the console-output handle (on the test board the console
+   handle carried no EDID, so a console-handle-only lookup silently
+   fell back to the firmware default). Pixel formats RGBX, BGRX and
   arbitrary bitmask layouts are supported.
 - **serial** (headless): when there is no framebuffer but a real
   16550/16450 UART answers at COM1/COM2, the UART becomes the whole
@@ -354,6 +496,75 @@ hardware:
   and independently confirmed by `ls /EFI/BOOT` (75264 B on disk),
   and the machine then rebooted into v0.7 from the persisted media —
   boot-from-media on real hardware, the last untested path.
+- **EDID native-resolution fix** (2026-12-12): on the real machine the
+   monitor's EDID sat on a GPU child handle, not the console handle, so
+   boot-mode selection found no EDID and stayed at the firmware default
+   800x600 even though the panel's native 1920x1080 was already in the
+   GOP mode list. The EDID lookup now scans the whole handle database
+   (the same fallback GOP discovery already used); the machine now
+   cold-boots to the panel's native 1920x1080 (240x67 cells, GOP mode
+   5), confirmed by `about` and `gfxmode`, and the fixed image was
+   persisted to the disk ESP (`ls /EFI/BOOT` shows 75776 B) and the USB
+   stick.
+- **fdisk QEMU gate + two fixes** (2026-12-12): the first fdisk gate
+  run under QEMU exposed a latent boot race — `input_poll` restored
+  the firmware's PIC mask exactly as found, so an unmasked IRQ0 let
+  the latched PIT tick fire into vector 0 (#DE panic, ~1 boot in 5);
+  IRQ0 now stays masked on restore, and every boot since is clean
+  (20+ runs, including the fdisk gate runs). The gate also exposed a
+  `disk` display bug: GPT names were read from the Attributes offset
+  (0x30) instead of Name (0x38), and the unnamed-ESP fallback tested
+  the wrong type GUID. With both fixed, the guest-written table is
+  byte-identical to the offline reference.
+- **Real-machine fdisk** (2026-12-13): the firmware-first `fdisk`
+  wrote the complete table to the real 1 TB drive through AMI's
+  BlockIO — every area written and readback-verified, no stall — and
+  Velox's AHCI read path then listed the new layout (ESP + data) with
+  the pre-existing FAT32 ESP contents intact. Re-running after a
+  `disk` command reproduces the shared-controller failure honestly
+  (readback mismatch caught by the sentinel verify) — the basis of
+  the `fdisk` warning and the Known-limitations entry above.
+- **Cleanup + full smoke gate** (2026-12-13): comment/documentation
+  accuracy pass (file headers, help strings and this README checked
+  against actual behaviour; dead `btest` relaxation removed), clean
+  zero-warning rebuild, and a 24/24 QEMU smoke gate on the final
+  binary: every shell command, `fdisk` abort + confirm over an
+  existing table, the guest-written table passing all offline checks
+  (38 of 2097152 sectors touched; the FAT inside the ESP range
+  untouched and mountable), the `fdisk`-after-`disk_init` warning +
+  clean abort, `reset` and the `fault div` panic report. The same
+  binary was flashed to the real machine and re-verified there
+  (fdisk + `disk` + warning path).
+- **wipe/format QEMU gate — 34/34** (2026-12-13): the clean-disk flow
+  gated end to end: `wipe` prompt/abort paths (bare CR and mid-run
+  `q`, host checking the untouched pattern survives), the full
+  zero-fill with host-side zero checks at the first, middle and last
+  sectors, `fdisk` + the offline GPT verifier, `format` + `fsck.fat`
+  clean (rc=0) + mdir listings, the mandatory `reset`, then
+  `flashdisk` persisting to both volumes — the fresh disk ESP
+  included ("2 volumes") — with the persisted BOOTX64.EFI md5
+  matching the sent image. The gate also root-caused two facts now
+  baked into the flow: firmware partition handles exist only from
+  boot-time enumeration (hence the reset), and fsck.fat requires
+  conventional `.`/`..` entries with a top-level `..` pointing at
+  cluster 0 — per dosfstools' `handle_dot()`, read out of the v4.2
+  source. A host-side SFS probe (fsprobe) confirmed OVMF's FatPkg
+  mounts the formatted volume without complaint, isolating the
+  earlier "1 volumes" `flashdisk` result to enumeration timing, not
+  volume content.
+- **Clean-disk flow on real hardware** (2026-12-13): the full
+  `wipe` → `fdisk` → `format` → `reset` → `flashdisk` sequence ran on
+  the i5-2400/AMI machine against the 1 TB disk: `wipe` erased and
+  verified all 931 GiB in ~2.2 h (~122 MiB/s average through firmware
+  BlockIO, first-GiB ETA accurate to ~20 %), `fdisk` wrote the GPT
+  (512 MiB ESP + raw data partition), `format` seeded the FAT32 ESP,
+  and after the mandatory `reset` `flashdisk` persisted the image to
+  both volumes ("persisted to 2 volumes"). The machine then booted the
+  new build from the USB stick and verified: `disk` shows the GPT
+  layout (ESP + "Velox Data"), `ls` mounts the FAT32 ESP, and
+  `\EFI\BOOT\BOOTX64.EFI` reads back at 96256 B with the conventional
+  `.`/`..` entries. IDENTIFY still answers empty on this controller
+  (known limitation; capacity falls back to the GPT).
 
 Development-harness notes: QEMU's TCG mode has known serial read
 glitches under fast load — use KVM; OVMF occasionally fails to load
@@ -371,13 +582,20 @@ retried).
   returned no identity strings, so `disk` shows no model there and
   capacity falls back to the GPT's LastUsableLBA; an empty identity
   is reported on the console and never treated as a device failure.
-- **Read-only**: no disk writes; the ESP is only written by the
-  `flashdisk` debug aid (through the firmware's FAT protocol). Note
-  that `flashdisk` writes *every* firmware-visible volume holding
-  `\EFI\BOOT\BOOTX64.EFI` — including USB sticks, which Velox's own
-  disk layer cannot see (the firmware's FS enumeration does). On
-  2026-12-12 this persisted the RC to both the disk ESP and the
-  USB stick, replacing the v0.6 stick contents.
+- **Writes are raw-sector only** (plus one filesystem writer): the
+  AHCI write path (`ahci_write`,
+  `disk_write`) writes whole sectors; the only filesystem writer is
+  `format`'s fixed-layout FAT32 ESP builder (`src/format.c` — structure
+  only, run after `wipe`), and it too goes through the firmware's
+  block IO. `fdisk` prefers the firmware's BlockIO protocol (the real machine's
+  drive stalls the AHCI DMA-write path — see the UEFI-phase write
+  policy above); the ESP is written by the `flashdisk`/`putk` debug
+  aids through the firmware's FAT protocol. Note that `flashdisk` and
+  `putk` write *every* firmware-visible volume holding the target file
+  — including USB sticks, which Velox's own disk layer cannot see (the
+  firmware's FS enumeration does). On 2026-12-12 a `flashdisk` run
+  persisted the RC to both the disk ESP and the USB stick, replacing
+  the v0.6 stick contents.
 - **The tick is off in v0.7.** The 1 kHz PIT tick (PIC handoff +
   IRQ0 unmask + `sti`) is implemented in `traps_ticks_enable()` but
   not called: on the real AMI board a live tick destabilises the
@@ -398,6 +616,22 @@ retried).
 - **FAT paths use forward slashes**: `ls \EFI\BOOT` is rejected
   ("cannot list"); `ls /EFI/BOOT` works. Backslash normalization is
   not implemented.
+- **Partition handles exist only from boot-time enumeration.** The
+  firmware creates partition/SFS handles at BDS/connect time only, so
+  a GPT written by `fdisk` in the same boot instance is invisible to
+  the firmware's file protocols: `flashdisk` right after `fdisk`
+  reports "1 volumes" (the USB stick) and cannot reach the fresh ESP
+  until a `reset`. The clean-disk flow includes the reset for this
+  reason.
+- **The firmware-write disk commands need a disk-untouched boot
+  instance.** If
+  `disk`/`ls`/`cat` (anything calling `disk_init`) ran first, Velox's
+  AHCI driver has reprogrammed the shared controller and the
+  firmware's BlockIO writes can silently vanish — the readback verify
+  catches it honestly (`gpt: readback mismatch ... got a5a5a5a5`,
+  nothing announced; the same sentinel guards `wipe`/`format`).
+  `fdisk`, `wipe` and `format` warn up front in that case; `reset`
+  and re-run for a clean attempt.
 
 ## Roadmap
 
@@ -409,3 +643,17 @@ retried).
 - [x] v0.6 — storage: AHCI + GPT/MBR + FAT16/32 reader (`disk`/`ls`/`cat`)
 - [x] v0.7 — IST stacks, firmware watchdog, gfx mode validation, FAT12, volume selection, IDENTIFY, serial hot-load; PIC handoff implemented, tick disabled on real boards (see Known limitations)
 - [ ] v1.0  — ExitBootServices transition, own drivers, own scheduler
+  - [x] M1 — `bootk` handoff (disk + serial), flat-binary kernel at
+    0x400000, AHCI quiesce before E82S; verified cold-boot on real HW
+  - [x] disk tooling — `fdisk` (GPT: 512 MiB ESP + raw data partition);
+    firmware BlockIO primary + AHCI write fallback; offline-verified
+    against `sgdisk`; QEMU-gated byte-identical; real-hardware verified
+    2026-12-13
+  - [x] clean-disk flow — `wipe` (whole-disk verified zero-fill, `q`
+    aborts) + `format` (FAT32 ESP, mkfs.fat-compatible layout, seeded
+    `\EFI\BOOT\BOOTX64.EFI` placeholder, fsck.fat-clean); firmware-
+    BlockIO only; QEMU-gated 34/34 including the mandatory `reset`
+    before `flashdisk`; real-hardware verified 2026-12-13 (931 GiB
+    wipe, 2-volume flashdisk, boot-from-stick + `disk`/`ls` checks)
+  - [ ] M2 — kernel PMM rebuild, gfx, input (interactive kernel)
+  - [ ] M3 — own drivers (NVMe, ...), scheduler

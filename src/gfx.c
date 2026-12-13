@@ -214,32 +214,68 @@ static void *gfx_find_gop(EFI_GUID *guid)
     return iface;
 }
 
+/* Locate the monitor's EDID. Firmware installs EFI_EDID_ACTIVE /
+ * _DISCOVERED either on the console handle or on a separate GPU child
+ * handle, so - exactly like gfx_find_gop() above - try the console
+ * handle first and then scan the whole handle database. Returns NULL
+ * when no EDID is present. */
+static EFI_GUID g_edid_active = EFI_EDID_ACTIVE_PROTOCOL_GUID;
+static EFI_GUID g_edid_disc   = EFI_EDID_DISCOVERED_PROTOCOL_GUID;
+
+static EFI_EDID_PROTOCOL *gfx_find_edid(void)
+{
+    EFI_GUID *guids[2];
+    void *iface;
+    int g;
+
+    guids[0] = &g_edid_active;
+    guids[1] = &g_edid_disc;
+
+    if (gST->ConsoleOutHandle) {
+        for (g = 0; g < 2; g++) {
+            iface = NULL;
+            if (gBS->HandleProtocol(gST->ConsoleOutHandle, guids[g], &iface)
+                    == EFI_SUCCESS && iface)
+                return (EFI_EDID_PROTOCOL *)iface;
+        }
+    }
+    if (gBS->LocateHandleBuffer) {
+        for (g = 0; g < 2; g++) {
+            UINTN count = 0, i;
+            EFI_HANDLE *handles = NULL;
+            if (gBS->LocateHandleBuffer(2 /* ByProtocol */, guids[g], NULL,
+                                        &count, &handles) != EFI_SUCCESS ||
+                count == 0 || !handles)
+                continue;
+            for (i = 0; i < count; i++) {
+                iface = NULL;
+                if (gBS->HandleProtocol(handles[i], guids[g], &iface)
+                        == EFI_SUCCESS && iface) {
+                    gBS->FreePool(handles);
+                    return (EFI_EDID_PROTOCOL *)iface;
+                }
+            }
+            gBS->FreePool(handles);
+        }
+    }
+    return NULL;
+}
+
 /* Boot-time mode selection. If the firmware exposes the monitor's EDID
- * (EFI_EDID_ACTIVE / _DISCOVERED on the console handle) and the EDID's
- * preferred (native) timing exists as a GOP mode, switch to it before we
- * draw, so we never land on a resolution the panel cannot display. This
- * matters on real PCs where a blank framebuffer cannot be fixed
- * interactively. No-op when no EDID is present (e.g. OVMF/QEMU). */
+ * (anywhere in the handle database) and the EDID's preferred (native)
+ * timing exists as a GOP mode, switch to it before we draw, so we land
+ * on a resolution the panel can actually display instead of whatever
+ * mode the firmware happened to pick. This matters on real PCs where a
+ * blank framebuffer cannot be fixed interactively. No-op when no EDID
+ * is present (e.g. OVMF/QEMU). */
 static void gfx_apply_edid_mode(void)
 {
-    EFI_GUID guid_active = EFI_EDID_ACTIVE_PROTOCOL_GUID;
-    EFI_GUID guid_disc  = EFI_EDID_DISCOVERED_PROTOCOL_GUID;
-    EFI_GUID *guid = &guid_active;
-    void *iface = NULL;
     EFI_EDID_PROTOCOL *edid;
     int ph = 0, pv = 0;
     UINT32 cur, m;
 
-    if (gBS->HandleProtocol(gST->ConsoleOutHandle, guid, &iface)
-            != EFI_SUCCESS || !iface) {
-        guid = &guid_disc;
-        iface = NULL;
-        if (gBS->HandleProtocol(gST->ConsoleOutHandle, guid, &iface)
-                != EFI_SUCCESS || !iface)
-            return;
-    }
-    edid = (EFI_EDID_PROTOCOL *)iface;
-    if (!edid->Edid || edid->SizeOfEdid < 128)
+    edid = gfx_find_edid();
+    if (!edid || !edid->Edid || edid->SizeOfEdid < 128)
         return;
     if (edid_preferred(edid->Edid, &ph, &pv) != 0)
         return;
@@ -480,3 +516,23 @@ const console_backend_t gfx_backend = {
     gfx_title_right,
     gfx_cursor,
 };
+
+/* v1.0 handoff (bootk): describe the live framebuffer to the kernel.
+ * The fb pointer is its own physical address - the preloader renders
+ * through the firmware's identity map, so VA == PA here - and stride
+ * is bytes per line (32-bit pixels). Returns 0 when no usable
+ * framebuffer exists (a serial-only machine hands off with fb 0/0). */
+int gfx_fb_info(UINT64 *phys, UINT32 *w, UINT32 *h, UINT32 *stride,
+                UINT32 *fmt)
+{
+    if (!gop || !gop->Mode || !gop->Mode->Info || !fb ||
+        !gfx_hres || !gfx_vres)
+        return 0;
+
+    if (phys)   *phys   = (UINT64)(UINTN)fb;
+    if (w)      *w      = (UINT32)gfx_hres;
+    if (h)      *h      = (UINT32)gfx_vres;
+    if (stride) *stride = pix_per_scan * 4;
+    if (fmt)    *fmt    = gop->Mode->Info->PixelFormat;
+    return 1;
+}

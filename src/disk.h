@@ -33,10 +33,19 @@ typedef struct {
  * of usable disks. Repeat calls are free. */
 int   disk_init(void);
 int   disk_count(void);
+int   disk_started(void);   /* 1 once the AHCI engine is Velox's */
 disk_t *disk_at(int i);
 
 /* Raw read at absolute LBA; 0 on success */
 int   disk_read(int disk_i, UINT64 lba, UINT32 n, void *buf);
+
+/* Raw write at absolute LBA; 0 on success */
+int   disk_write(int disk_i, UINT64 lba, UINT32 n, const void *buf);
+
+/* Re-read one disk's on-disk tables and rebuild its cached partition
+ * list (and FAT probes); 0 on success. Use after rewriting a layout
+ * (fdisk) so `disk` shows the new state without a reboot. */
+int   disk_rescan(int disk_i);
 
 /* Read at partition-relative LBA */
 int   disk_read_part(int disk_i, int part_i, UINT64 rel_lba,

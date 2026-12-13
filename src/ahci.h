@@ -2,16 +2,16 @@
 #include "uefi.h"
 
 /*
- * Minimal AHCI driver (v0.7): polling, DMA reads + IDENTIFY.
+ * Minimal AHCI driver (v0.7): polling, DMA reads + writes + IDENTIFY.
  *
  * One controller (the first PCI class 0x01/0x06 device), all its
  * implemented ports. Each port that reports a device gets a command
  * list, a command table and a FIS receive buffer; reads go out as
- * READ DMA EXT (0x25) and the device identity as IDENTIFY DEVICE
- * (0xEC) - over AHCI both are DMAed through the PRDT by the HBA -
- * with a single PRDT entry (callers pass buffers from
- * mem_alloc_pages, which are physically contiguous). Completion
- * is polled on PxIS - no interrupts, no NCQ, no writes, no port
+ * READ DMA EXT (0x25), writes as WRITE DMA EXT (0x35) and the device
+ * identity as IDENTIFY DEVICE (0xEC) - over AHCI all three are DMAed
+ * through the PRDT by the HBA - with a single PRDT entry (callers pass
+ * buffers from mem_alloc_pages, which are physically contiguous).
+ * Completion is polled on PxIS - no interrupts, no NCQ, no port
  * multipliers. Firmware is never reset wholesale; each port's engine
  * is stopped and re-initialized under us instead.
  */
@@ -43,3 +43,18 @@ int  ahci_identify(ahci_disk_t *d);
  * physically contiguous mem_alloc_pages buffer (the PRDT describes it
  * as one physical run). 0 on success, <0 on error/timeout. */
 int  ahci_read(ahci_disk_t *d, UINT64 lba, UINT32 sectors, void *buf);
+
+/* Write `sectors` 512 B sectors at `lba` from buf (same buffer
+ * contract as ahci_read; x86 DMA is cache-coherent, no flush needed).
+ * 0 on success, <0 on error/timeout. */
+int  ahci_write(ahci_disk_t *d, UINT64 lba, UINT32 sectors,
+                const void *buf);
+
+/* Stop every port engine on the controller - the handoff side of the
+ * "engines run under us" contract. A bus-mastering engine left running
+ * through ExitBootServices can still touch host memory (late command
+ * completions, retries of a timed-out command), and a bare-metal
+ * kernel has no firmware to arbitrate that. Returns the number of
+ * engines stopped; 0 when the controller was never initialized (the
+ * serial boot path never starts one). */
+int  ahci_quiesce(void);

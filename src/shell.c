@@ -19,7 +19,11 @@
 #include "mm.h"
 #include "uefi.h"
 #include "xfer.h"
+#include "bootk.h"
 #include "disk.h"
+#include "gpt.h"
+#include "wipe.h"
+#include "format.h"
 #include "fat.h"
 #include "ahci.h"
 
@@ -160,8 +164,8 @@ static void line_serial_sync(void)
 static const char *cmd_names[] = {
     "help", "about", "mem", "map", "uptime", "time", "clear", "echo",
     "bench", "keys", "traps", "mm", "fault", "gfxmode",
-    "disk", "ls", "cat", "flash", "flashdisk",
-    "reset", "halt",
+    "disk", "fdisk", "wipe", "format", "ls", "cat", "flash", "flashdisk",
+    "bootk", "putk", "reset", "halt",
 };
 #define NCMDS ((int)(sizeof(cmd_names) / sizeof(cmd_names[0])))
 
@@ -178,15 +182,21 @@ static void cmd_help(void)
     cprintf("  echo <text>     print text\n");
     cprintf("  gfxmode [n]     list GOP modes / switch to mode n\n");
     cprintf("  disk            disks, partitions and FAT volumes\n");
+    cprintf("  fdisk [disk]    write a GPT: 512 MiB ESP + raw data (DESTRUCTIVE)\n");
+    cprintf("  wipe [disk]     zero-fill the whole disk, verified (DESTRUCTIVE)\n");
+    cprintf("  format [disk]   FAT32-format the ESP region + boot placeholder\n");
     cprintf("  ls [d:p] [path] list a directory (d:p = disk:part)\n");
     cprintf("  cat [d:p] <path> print a file (d:p = disk:part)\n");
     cprintf("  flash           receive an image over serial and run it\n");
     cprintf("  flashdisk       receive, write to the boot ESP, then run\n");
+    cprintf("  bootk           hand off to /KERNEL.BIN (one-way)\n");
+    cprintf("  bootk serial    receive a kernel over serial, hand off\n");
+    cprintf("  putk            receive a kernel image, save it to ESPs\n");
     cprintf("  bench           memory and ALU throughput test\n");
     cprintf("  keys            show last raw key codes (scan/unicode)\n");
     cprintf("  traps           IDT/GDT ownership and PIT tick status\n");
     cprintf("  mm              page tables and higher-half layout\n");
-    cprintf("  fault <kind>    trigger a CPU exception (ud2|div|gp|null|ro)\n");
+    cprintf("  fault <kind>    CPU exception test (ud2|div|gp|ro)\n");
     cprintf("  reset           warm reboot via UEFI ResetSystem\n");
     cprintf("  halt            stop the CPU (power cycle to restart)\n");
 }
@@ -237,7 +247,7 @@ static void cmd_about(void)
     else
         cprintf("  serial    none detected\n");
     if (traps_active())
-        cprintf("  traps     IDT/GDT owned, PIT 1 kHz timebase\n");
+        cprintf("  traps     IDT/GDT owned, TSC timebase (tick off)\n");
     cprintf("  mm        page tables owned (%s)\n",
             mm_hole() == 1 ? "higher-half + NULL guard"
                            : "higher-half");
@@ -551,6 +561,203 @@ static void cmd_disk(void)
     }
 }
 
+#define FD_CONFIRM_S 20    /* wait for the destructive-op confirmation */
+
+/* Serial-only y confirmation with the FD_CONFIRM_S window: the prompt
+ * goes to the serial tap, y/Y confirms, a bare CR/NL aborts, any other
+ * key is swallowed. 1 if confirmed. Shared by the destructive commands
+ * (fdisk, wipe, format). */
+static int serial_yes(const char *prompt)
+{
+    UINT64 t0 = velox_rdtsc();
+    UINT64 limit = time_hz() * FD_CONFIRM_S;
+    int c;
+
+    serial_write(prompt);
+    for (;;) {
+        c = serial_getc();
+        if (c >= 0) {
+            if (c == 'y' || c == 'Y') {
+                serial_write("y\r\n");
+                return 1;
+            }
+            if (c == '\r' || c == '\n') {
+                serial_write("\r\n");
+                return 0;
+            }
+            /* swallow any other keystrokes up to the line end */
+            continue;
+        }
+        if ((UINT64)(velox_rdtsc() - t0) >= limit)
+            return 0;
+    }
+}
+
+/* Parse the optional "[disk]" argument of the disk commands; 1 on
+ * success (*di filled, default 0), 0 with the reason printed. */
+static int parse_disk_arg(const char *tag, const char *arg, int *di)
+{
+    *di = 0;
+    if (!arg || !*arg)
+        return 1;
+    if (*arg < '0' || *arg > '9') {
+        cprintf_attr(ATTR_ERR, "%s: bad disk index\n", tag);
+        return 0;
+    }
+    while (*arg >= '0' && *arg <= '9')
+        *di = *di * 10 + (*arg++ - '0');
+    while (*arg == ' ')
+        arg++;
+    if (*arg) {
+        cprintf_attr(ATTR_ERR, "%s: usage: %s [disk]\n", tag, tag);
+        return 0;
+    }
+    return 1;
+}
+
+/* The shared-controller caveat: once the disk layer has run this boot,
+ * Velox's AHCI driver owns the engine and the firmware's BlockIO writes
+ * can silently vanish (see fwio.h) - warn before a destructive
+ * firmware write. */
+static void fwio_started_warn(const char *tag)
+{
+    if (disk_started())
+        cprintf_attr(ATTR_ERR, "%s: WARNING: a disk command already ran "
+                     "this boot - Velox reprogrammed the AHCI engine and "
+                     "the firmware's writes may silently vanish; `reset` "
+                     "and re-run %s for a clean attempt\n", tag, tag);
+}
+
+static int fdisk_confirm(void)
+{
+    cprintf_attr(ATTR_ERR, "fdisk: DESTROYS the partition table (MBR, GPT "
+                     "and backups) and writes:\n");
+    cprintf_attr(ATTR_ERR, "fdisk:   ESP   512 MiB at LBA 2048\n");
+    cprintf_attr(ATTR_ERR, "fdisk:   data  the rest of the disk, left raw\n");
+    cprintf_attr(ATTR_ERR, "fdisk: existing partition contents are not "
+                     "zeroed\n");
+
+    /* --- confirm on the serial tap: this rewrites the table --- */
+    return serial_yes("fdisk: WIPES PARTITION TABLE - type y to proceed "
+                      "(20 s)\r\n");
+}
+
+/* fdisk [disk]: (over)write the disk's partition table as GPT - a
+ * 512 MiB ESP at LBA 2048 plus a raw data partition filling the rest
+ * of the usable area. The firmware's BlockIO is the transport when a
+ * whole-disk handle exists (UEFI-phase policy - see the gpt.c file
+ * header); Velox's AHCI write path is the fallback. Destructive:
+ * confirms on the serial tap first, like flashdisk/putk. */
+static void cmd_fdisk(const char *arg)
+{
+    int di = 0;
+    int n;
+    disk_t *d;
+    UINT64 fwn = 0;
+
+    /* validate the argument before touching the disk: the first disk
+     * command of a boot instance can stall for tens of seconds */
+    if (!parse_disk_arg("fdisk", arg, &di))
+        return;
+    /* UEFI-phase policy: the firmware's own block IO whenever a
+     * whole-disk handle exists - Velox's AHCI driver must not run
+     * first (sharing the controller makes the firmware's writes
+     * vanish; see the gpt.c file header) */
+    if (gpt_fw_probe((UINTN)di, &fwn) == 0) {
+        cprintf_attr(ATTR_ERR, "fdisk: disk %d: firmware block IO, "
+                     "%llu sectors\n", di, (unsigned long long)fwn);
+        fwio_started_warn("fdisk");
+        if (!fdisk_confirm()) {
+            cprintf_attr(ATTR_ERR, "fdisk: not confirmed - aborted\n");
+            return;
+        }
+        if (gpt_fw_create((UINTN)di) != 0)
+            return;
+        cprintf_attr(ATTR_SYS,
+                     "fdisk: done - `disk` shows the new layout\n");
+        return;
+    }
+
+    /* no firmware handle: Velox's own AHCI path */
+    n = disk_init();
+    if (!n) {
+        cprintf_attr(ATTR_SYS, "no AHCI disks found\n");
+        return;
+    }
+    d = disk_at(di);
+    if (!d) {
+        cprintf_attr(ATTR_ERR, "fdisk: no disk %d\n", di);
+        return;
+    }
+    if (!d->usable) {
+        cprintf_attr(ATTR_ERR, "fdisk: disk %d is not usable\n", di);
+        return;
+    }
+    if (d->sectors == 0) {
+        cprintf_attr(ATTR_ERR, "fdisk: disk %d: size unknown - refusing\n",
+                     di);
+        return;
+    }
+
+    cprintf_attr(ATTR_ERR, "fdisk: disk %d: %.40s, %llu sectors\n", di,
+                 d->model, (unsigned long long)d->sectors);
+    if (!fdisk_confirm()) {
+        cprintf_attr(ATTR_ERR, "fdisk: not confirmed - aborted\n");
+        return;
+    }
+    if (gpt_create(di) != 0)
+        return;
+    disk_rescan(di);          /* refresh the cache so `disk` is current */
+    cprintf_attr(ATTR_SYS, "fdisk: done - `disk` shows the new layout\n");
+}
+
+/* wipe [disk]: zero-fill the whole disk through firmware block IO,
+ * every chunk write-verified - the "delete everything" half of the
+ * clean-disk flow (wipe -> fdisk -> format -> flashdisk). No AHCI
+ * fallback: Velox's own write path stalls on the real machine's drive,
+ * so the command only exists on the firmware transport. 'q' between
+ * chunks aborts; `fdisk` afterwards makes the disk usable again. */
+static void cmd_wipe(const char *arg)
+{
+    int di = 0;
+
+    if (!parse_disk_arg("wipe", arg, &di))
+        return;
+    fwio_started_warn("wipe");
+    if (!serial_yes("wipe: ERASES EVERY SECTOR ON THE DISK - type y to "
+                    "proceed (20 s, 'q' aborts mid-run)\r\n")) {
+        cprintf_attr(ATTR_ERR, "wipe: not confirmed - aborted\n");
+        return;
+    }
+    if (wipe_disk((UINTN)di) != 0)
+        return;
+    cprintf_attr(ATTR_SYS, "wipe: disk erased - run `fdisk` next\n");
+}
+
+/* format [disk]: FAT32-format the fixed ESP region of the disk through
+ * firmware block IO (the "make it bootable" half of the clean-disk
+ * flow): boot sector, FSInfo, backup boot record, dual FATs and a
+ * seeded \EFI\BOOT\BOOTX64.EFI placeholder file, so flashdisk/putk can
+ * identify the volume. Structure only - run after `wipe` for a clean
+ * volume (old data would sit in unallocated clusters otherwise). */
+static void cmd_format(const char *arg)
+{
+    int di = 0;
+
+    if (!parse_disk_arg("format", arg, &di))
+        return;
+    fwio_started_warn("format");
+    if (!serial_yes("format: REWRITES THE ESP REGION AS FAT32 - type y to "
+                    "proceed (20 s)\r\n")) {
+        cprintf_attr(ATTR_ERR, "format: not confirmed - aborted\n");
+        return;
+    }
+    if (format_esp((UINTN)di) != 0)
+        return;
+    cprintf_attr(ATTR_SYS, "format: `reset`, then `flashdisk` - the "
+                 "firmware sees the fresh ESP only after a reboot\n");
+}
+
 /* Parse an optional "disk:part" volume selector at the head of an
  * argument (v0.7 volume selection: `ls 1:0 /dir`, `cat 0:2 file`).
  * Returns 1 and fills the disk/part indices, advancing *rest past the
@@ -770,10 +977,15 @@ static void run_command(char *cmd)
     else if (!velox_strcmp(cmd, "fault"))  cmd_fault(arg);
     else if (!velox_strcmp(cmd, "gfxmode")) cmd_gfxmode(arg);
     else if (!velox_strcmp(cmd, "disk"))   cmd_disk();
+    else if (!velox_strcmp(cmd, "fdisk"))  cmd_fdisk(arg);
+    else if (!velox_strcmp(cmd, "wipe"))   cmd_wipe(arg);
+    else if (!velox_strcmp(cmd, "format")) cmd_format(arg);
     else if (!velox_strcmp(cmd, "ls"))     cmd_ls(arg);
     else if (!velox_strcmp(cmd, "cat"))    cmd_cat(arg);
     else if (!velox_strcmp(cmd, "flash"))   xfer_flash();
     else if (!velox_strcmp(cmd, "flashdisk")) xfer_flashdisk();
+    else if (!velox_strcmp(cmd, "bootk"))   bootk_run(arg);
+    else if (!velox_strcmp(cmd, "putk"))    xfer_putk();
     else if (!velox_strcmp(cmd, "reset") || !velox_strcmp(cmd, "reboot"))
         cmd_reset();
     else if (!velox_strcmp(cmd, "halt"))   cmd_halt();

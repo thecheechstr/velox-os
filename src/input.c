@@ -183,13 +183,16 @@ void input_poll(void)
      * value - seconds to a minute into an otherwise idle shell). cli
      * alone does not hold the tick out: the firmware's own sti
      * overrides it. Masking at the PIC does. The mask in effect is
-     * saved first and restored after the loop, so Velox never changes
-     * the firmware's PIC state: this build runs interrupt-free (no
-     * ICW re-init, no sti - see main.c), and restoring a hardcoded
-     * "IRQ0 unmasked" would hand a live tick to a PIC whose vector
-     * base OVMF never set - the tick then arrives as vector 0 and
-     * panics (#DE), which is exactly how this build died 12/12 at
-     * boot, right after the banner, before this save/restore. */
+     * saved first and restored after the loop - except that IRQ0 stays
+     * masked on the way out: this build runs interrupt-free (no ICW
+     * re-init, no sti - see main.c), time.c falls back to the TSC when
+     * ticks stay zero, and a restored-unmasked IRQ0 lets the latched
+     * tick fire the instant the mask lifts - into whatever the PIC's
+     * vector base happens to be. OVMF on q35 never sets it (it uses
+     * the APIC), so the tick then arrives as vector 0 and panics
+     * (#DE) - a race that killed roughly one boot in five under QEMU,
+     * right after the banner. Forcing IRQ0 masked removes the whole
+     * tick class; every other IRQ bit is restored as found. */
     UINT8 imr_saved = inb(0x21);
     outb(0x21, 0xFF);
 
@@ -231,7 +234,7 @@ void input_poll(void)
             push(v);
     }
 
-    outb(0x21, imr_saved);      /* restore the firmware's mask state   */
+    outb(0x21, imr_saved | 0xFE);   /* restore, IRQ0 stays masked      */
 
     serial_poll();
 }

@@ -61,6 +61,10 @@ def main():
     ap.add_argument("file", help="file to send (a PE/COFF .efi image)")
     ap.add_argument("--sock", help="unix socket instead of a device (QEMU)")
     ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--trigger-delay", type=float, default=0.0,
+                    help="seconds between trigger characters - the real "
+                         "machine's serial RX drops chars at speed "
+                         "(try 0.04)")
     ap.add_argument("--ready-timeout", type=float, default=8.0)
     ap.add_argument("--confirm-timeout", type=float, default=15.0,
                     help="seconds to wait for the guest's y-prompt "
@@ -95,7 +99,11 @@ def main():
 
     try:
         # --- trigger + wait for the READY marker ----------------------
-        link.write(b"flashdisk\r\n")
+        if args.trigger_delay > 0:
+            for ch in b"flashdisk\r\n":
+                link.write(bytes([ch])); time.sleep(args.trigger_delay)
+        else:
+            link.write(b"flashdisk\r\n")
         buf = b""
         t0 = time.time()
         while time.time() - t0 < args.ready_timeout:

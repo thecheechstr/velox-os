@@ -277,6 +277,50 @@ typedef struct {
 #define EFI_FILE_ATTR_HIDDEN    0x02ULL
 
 /* ------------------------------------------------------------------ */
+/* Block IO - used by `fdisk` to write the GPT through the firmware's  */
+/* own disk driver. Velox's raw AHCI path stalls on the real machine's */
+/* drive (WRITE DMA EXT dies in BSY+DRQ with PxSERR DIAG_H during     */
+/* data-FIS transmission) while the firmware driver writes the same   */
+/* media without trouble - `flashdisk` persisting to the ESP proves   */
+/* it. Layouts verified against EDK2 MdePkg/Include/Protocol/BlockIo  */
+/* .h (identical in edk2-stable201903..master). The Read/WriteBlocks  */
+/* MediaId parameter is UINT64 per the UEFI 2.x spec; EDK2 still      */
+/* declares UINT32 - passing a zero-extended value is ABI-safe with   */
+/* either.                                                            */
+/* ------------------------------------------------------------------ */
+#define EFI_BLOCK_IO_PROTOCOL_GUID \
+    { 0x964e5b21, 0x6459, 0x11d2, \
+      { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
+typedef struct {
+    UINT32  MediaId;             /* 0x00 */
+    BOOLEAN RemovableMedia;      /* 0x04 */
+    BOOLEAN MediaPresent;        /* 0x05 */
+    BOOLEAN LogicalPartition;    /* 0x06 */
+    BOOLEAN ReadOnly;            /* 0x07 */
+    BOOLEAN WriteCaching;        /* 0x08 */
+    UINT32  BlockSize;           /* 0x0C */
+    UINT32  IoAlign;             /* 0x10 */
+    UINT64  LastBlock;           /* 0x18 */
+    /* revision 2+ adds LowestAlignedLba / LogicalBlocksPerPhysical-
+     * Block, revision 3+ OptimalTransferLengthGranularity - unused */
+} EFI_BLOCK_IO_MEDIA;
+
+typedef EFI_STATUS (*EFI_BLOCK_IO_RESET)(void *);
+typedef EFI_STATUS (*EFI_BLOCK_IO_READ)(void *, UINT64, UINT64, UINTN, void *);
+typedef EFI_STATUS (*EFI_BLOCK_IO_WRITE)(void *, UINT64, UINT64, UINTN, void *);
+typedef EFI_STATUS (*EFI_BLOCK_IO_FLUSH)(void *, UINT64);
+
+typedef struct {
+    UINT64              Revision;       /* 0x00 */
+    EFI_BLOCK_IO_MEDIA *Media;          /* 0x08 */
+    EFI_BLOCK_IO_RESET  Reset;          /* 0x10 */
+    EFI_BLOCK_IO_READ   ReadBlocks;     /* 0x18 */
+    EFI_BLOCK_IO_WRITE  WriteBlocks;    /* 0x20 */
+    EFI_BLOCK_IO_FLUSH  FlushBlocks;    /* 0x28 */
+} EFI_BLOCK_IO_PROTOCOL;
+
+/* ------------------------------------------------------------------ */
 /* Boot services (only the members Velox uses; offsets verified)       */
 /* ------------------------------------------------------------------ */
 typedef EFI_STATUS (*EFI_ALLOCATE_PAGES)(UINTN, UINTN, UINTN, EFI_PHYSICAL_ADDRESS *);

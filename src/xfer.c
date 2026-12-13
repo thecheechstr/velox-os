@@ -93,11 +93,14 @@ static int getc_dl(UINT64 start, UINT64 limit)
 /* ------------------------------------------------------------------ */
 /* receive: one image from the wire protocol into buf[0..cap)          */
 /* ------------------------------------------------------------------ */
-/* On success *out_size holds the image length and buf holds a verified
- * PE/COFF image. On failure a diagnostic is printed and the buffer is
- * undefined; the caller must not use it. */
-static EFI_STATUS xfer_recv(const char *tag, UINT8 *buf, UINTN cap,
-                            UINTN *out_size)
+/* check_pe: verify an MZ/PE signature before reporting success. The
+ * flash/flashdisk path hands the buffer to the firmware's PE loader,
+ * so the check belongs there; the v1.0 kernel path delivers a flat
+ * binary (no signature to verify) and passes 0. On success *out_size
+ * holds the image length; on failure a diagnostic is printed and the
+ * buffer is undefined - the caller must not use it. */
+static EFI_STATUS xfer_recv2(const char *tag, UINT8 *buf, UINTN cap,
+                             UINTN *out_size, int check_pe)
 {
     UINTN  size = 0;
     UINT8  expect = 0;                 /* next sequence number we accept */
@@ -205,8 +208,9 @@ static EFI_STATUS xfer_recv(const char *tag, UINT8 *buf, UINTN cap,
     /* --- verify a PE/COFF signature before handing anything to the
      *     firmware or the disk, so a truncated or corrupt image fails
      *     here instead of crashing inside LoadImage (or, worse, being
-     *     written to the boot media) --- */
-    {
+     *     written to the boot media). The flat-binary kernel path
+     *     (check_pe == 0) has no signature to check. --- */
+    if (check_pe) {
         const UINT8 *p = buf;
         UINT32 off;
 
@@ -223,6 +227,18 @@ static EFI_STATUS xfer_recv(const char *tag, UINT8 *buf, UINTN cap,
 
     *out_size = size;
     return EFI_SUCCESS;
+}
+
+static EFI_STATUS xfer_recv(const char *tag, UINT8 *buf, UINTN cap,
+                            UINTN *out_size)
+{
+    return xfer_recv2(tag, buf, cap, out_size, 1);
+}
+
+EFI_STATUS xfer_recv_flat(const char *tag, UINT8 *buf, UINTN cap,
+                          UINTN *out_size)
+{
+    return xfer_recv2(tag, buf, cap, out_size, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -291,6 +307,11 @@ static const CHAR16 k_esp_path[] = {
     'B', 'O', 'O', 'T', 'X', '6', '4', '.', 'E', 'F', 'I', 0
 };
 
+/* v1.0: where putk stores the kernel image (FAT root, 8.3 name) */
+static const CHAR16 k_kernel_path[] = {
+    '\\', 'K', 'E', 'R', 'N', 'E', 'L', '.', 'B', 'I', 'N', 0
+};
+
 /* root file handle of a volume, or NULL */
 static EFI_FILE_PROTOCOL *vol_root(EFI_HANDLE hnd)
 {
@@ -325,9 +346,11 @@ static int esp_has_bootfile(EFI_HANDLE hnd)
     return has;
 }
 
-/* pass 2: replace the boot file with img[0..size), then read it back
- * and compare. EFI_SUCCESS only when the bytes on media match. */
-static EFI_STATUS esp_write_file(EFI_HANDLE hnd, const UINT8 *img,
+/* pass 2: replace `path` with img[0..size), then read it back and
+ * compare. EFI_SUCCESS only when the bytes on media match. `tag`
+ * names the caller in the diagnostics (flashdisk / putk). */
+static EFI_STATUS esp_write_file(EFI_HANDLE hnd, const char *tag,
+                                 const CHAR16 *path, const UINT8 *img,
                                  UINTN size)
 {
     EFI_FILE_PROTOCOL *root = vol_root(hnd);
@@ -346,40 +369,47 @@ static EFI_STATUS esp_write_file(EFI_HANDLE hnd, const UINT8 *img,
         return EFI_OUT_OF_RESOURCES;
     }
 
-    /* open the existing file (probed moments ago, so it must be there)
-     * and delete it: the file protocol has no truncate, and overwriting
-     * in place would leave a stale tail when the new image is smaller */
-    st = root->Open(root, &f, (CHAR16 *)k_esp_path,
+    /* If the target already exists, delete it first: the file protocol
+     * has no truncate, and overwriting in place would leave a stale
+     * tail when the new image is smaller. A first-time putk has nothing
+     * to delete - EFI_NOT_FOUND there is normal, so fall through and
+     * let the create below make the file. */
+    st = root->Open(root, &f, (CHAR16 *)path,
                     EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-    if (st != EFI_SUCCESS || !f) {
-        cprintf_attr(ATTR_ERR, "flashdisk: open-for-delete failed (%llx)\n",
-                     (unsigned long long)st);
-        if (st == EFI_SUCCESS)
-            st = EFI_DEVICE_ERROR;
-        goto out;
-    }
-    st = f->Delete(f);
-    f = NULL;                           /* Delete closes the handle per
+    if (st == EFI_SUCCESS && f) {
+        st = f->Delete(f);
+        f = NULL;                       /* Delete closes the handle per
                                          * spec ("Close and delete the
                                          * file handle"); FatPkg does the
                                          * same - closing again would be
                                          * a use-after-free */
-    if (st != EFI_SUCCESS) {
-        cprintf_attr(ATTR_ERR,
-            "flashdisk: delete failed (%llx) - read-only or in use?\n",
-            (unsigned long long)st);
-        goto out;
+        if (st != EFI_SUCCESS) {
+            cprintf_attr(ATTR_ERR,
+                "%s: delete failed (%llx) - read-only or in use?\n", tag,
+                (unsigned long long)st);
+            goto out;
+        }
+    } else {
+        f = NULL;                       /* Open failed: handle undefined */
+        if (st != EFI_NOT_FOUND) {
+            cprintf_attr(ATTR_ERR, "%s: open-for-delete failed (%llx)\n",
+                         tag, (unsigned long long)st);
+            if (st == EFI_SUCCESS)
+                st = EFI_DEVICE_ERROR;
+            goto out;
+        }
+        /* EFI_NOT_FOUND: nothing to delete; create below will make it */
     }
 
     /* create a fresh file of exactly this size. FatPkg accepts only the
      * exact mode combos READ / READ|WRITE / READ|WRITE|CREATE (its
      * FatOpenEx switches on the whole value), so creation must carry
      * READ too even though we only write. */
-    st = root->Open(root, &f, (CHAR16 *)k_esp_path,
+    st = root->Open(root, &f, (CHAR16 *)path,
                     EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE |
                     EFI_FILE_MODE_CREATE, 0);
     if (st != EFI_SUCCESS || !f) {
-        cprintf_attr(ATTR_ERR, "flashdisk: create failed (%llx)\n",
+        cprintf_attr(ATTR_ERR, "%s: create failed (%llx)\n", tag,
                      (unsigned long long)st);
         if (st == EFI_SUCCESS)
             st = EFI_DEVICE_ERROR;
@@ -394,7 +424,7 @@ static EFI_STATUS esp_write_file(EFI_HANDLE hnd, const UINT8 *img,
         if (st != EFI_SUCCESS || n == 0) {
             if (st == EFI_SUCCESS)
                 st = EFI_DEVICE_ERROR;
-            cprintf_attr(ATTR_ERR, "flashdisk: write failed (%llx) at %u\n",
+            cprintf_attr(ATTR_ERR, "%s: write failed (%llx) at %u\n", tag,
                          (unsigned long long)st, (UINT32)off);
             f->Close(f);
             f = NULL;
@@ -406,15 +436,15 @@ static EFI_STATUS esp_write_file(EFI_HANDLE hnd, const UINT8 *img,
     st = f->Close(f);
     f = NULL;
     if (st != EFI_SUCCESS) {
-        cprintf_attr(ATTR_ERR, "flashdisk: close failed (%llx)\n",
+        cprintf_attr(ATTR_ERR, "%s: close failed (%llx)\n", tag,
                      (unsigned long long)st);
         goto out;
     }
 
     /* verify: read the file back and compare byte for byte */
-    st = root->Open(root, &f, (CHAR16 *)k_esp_path, EFI_FILE_MODE_READ, 0);
+    st = root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0);
     if (st != EFI_SUCCESS || !f) {
-        cprintf_attr(ATTR_ERR, "flashdisk: verify open failed (%llx)\n",
+        cprintf_attr(ATTR_ERR, "%s: verify open failed (%llx)\n", tag,
                      (unsigned long long)st);
         if (st == EFI_SUCCESS)
             st = EFI_DEVICE_ERROR;
@@ -427,14 +457,15 @@ static EFI_STATUS esp_write_file(EFI_HANDLE hnd, const UINT8 *img,
             n = VERIFY_CHUNK;
         st = f->Read(f, &n, vb);
         if (st != EFI_SUCCESS || n == 0) {
-            cprintf_attr(ATTR_ERR, "flashdisk: verify read failed (%llx)"
-                         " at %u\n", (unsigned long long)st, (UINT32)off);
+            cprintf_attr(ATTR_ERR, "%s: verify read failed (%llx)"
+                          " at %u\n", tag, (unsigned long long)st,
+                          (UINT32)off);
             if (st == EFI_SUCCESS)
                 st = EFI_DEVICE_ERROR;
             goto out;
         }
         if (velox_memcmp(vb, img + off, n) != 0) {
-            cprintf_attr(ATTR_ERR, "flashdisk: verify MISMATCH at %u\n",
+            cprintf_attr(ATTR_ERR, "%s: verify MISMATCH at %u\n", tag,
                          (UINT32)off);
             st = EFI_DEVICE_ERROR;
             goto out;
@@ -542,7 +573,8 @@ void xfer_flashdisk(void)
     for (UINTN i = 0; i < nhandles; i++) {
         if (!esp_has_bootfile(handles[i]))
             continue;                   /* not an ESP for us */
-        if (esp_write_file(handles[i], buf, size) == EFI_SUCCESS)
+        if (esp_write_file(handles[i], "flashdisk", k_esp_path, buf, size)
+                == EFI_SUCCESS)
             n_ok++;
     }
     gBS->FreePool(handles);
@@ -559,6 +591,123 @@ void xfer_flashdisk(void)
         "image\n", (UINT32)n_ok, n_ok == 1 ? "" : "s");
 
     xfer_run(buf, size);
+
+out:
+    if (buf)
+        gBS->FreePool(buf);
+}
+/* ------------------------------------------------------------------ */
+/* putk: persist a kernel image to the ESPs (v1.0)                     */
+/* ------------------------------------------------------------------ */
+/* Receives a flat-binary kernel (no PE check - the kernel is not a PE
+ * image) and writes it to \KERNEL.BIN on every ESP volume that holds
+ * the boot file: the same volume set flashdisk uses. Nothing is
+ * started; the image waits on media until `bootk` hands off to it. */
+void xfer_putk(void)
+{
+    UINT8 *buf = NULL;
+    UINTN  size = 0;
+    EFI_HANDLE *handles = NULL;
+    UINTN  nhandles = 0, n_esp = 0, n_ok = 0;
+    EFI_STATUS st;
+
+    if (!serial_present()) {
+        cprintf_attr(ATTR_ERR, "putk: no serial port - cannot receive\n");
+        return;
+    }
+    if (!gBS->LocateHandleBuffer) {
+        cprintf_attr(ATTR_ERR,
+            "putk: firmware lacks LocateHandleBuffer\n");
+        return;
+    }
+    if (gBS->AllocatePool(4 /* EfiBootServicesData */, XFER_CAP,
+                          (void **)&buf) != EFI_SUCCESS || !buf) {
+        cprintf_attr(ATTR_ERR, "putk: cannot allocate %u MiB buffer\n",
+                      (UINT32)(XFER_CAP >> 20));
+        return;
+    }
+
+    st = xfer_recv_flat("putk", buf, XFER_CAP, &size);
+    if (st != EFI_SUCCESS)
+        goto out;
+
+    /* --- pass 1: count the ESP volumes (flashdisk's scan) --- */
+    st = gBS->LocateHandleBuffer(2 /* ByProtocol */, (EFI_GUID *)&k_sfs_guid,
+                                 NULL, &nhandles, &handles);
+    if (st != EFI_SUCCESS || nhandles == 0) {
+        cprintf_attr(ATTR_ERR, "putk: no file-system volumes "
+                     "visible (%llx)\n", (unsigned long long)st);
+        goto out;
+    }
+    for (UINTN i = 0; i < nhandles; i++)
+        if (esp_has_bootfile(handles[i]))
+            n_esp++;
+    gBS->FreePool(handles);
+    handles = NULL;
+
+    if (n_esp == 0) {
+        cprintf_attr(ATTR_ERR,
+            "putk: no volume holds \\EFI\\BOOT\\BOOTX64.EFI - "
+            "not booted from an ESP?\n");
+        goto out;
+    }
+    cprintf_attr(ATTR_SYS,
+        "putk: got %u bytes; %u ESP volume%s hold the boot file\n",
+        (UINT32)size, (UINT32)n_esp, n_esp == 1 ? "" : "s");
+
+    /* --- confirm on the serial tap: this writes boot media --- */
+    {
+        UINT64 t0 = velox_rdtsc();
+        UINT64 limit = time_hz() * CONFIRM_TIMEOUT_S;
+        int c, ok = 0;
+
+        serial_write("putk: writes \\KERNEL.BIN to boot media - "
+                     "type y to proceed (" STR(CONFIRM_TIMEOUT_S) " s)\r\n");
+        for (;;) {
+            c = getc_dl(t0, limit);
+            if (c == 'y' || c == 'Y') {
+                serial_write("y\r\n");
+                ok = 1;
+                break;
+            }
+            if (c < 0 || c == '\r' || c == '\n') {
+                serial_write("\r\n");
+                break;
+            }
+            /* swallow any other keystrokes up to the line end */
+        }
+        if (!ok) {
+            cprintf_attr(ATTR_ERR, "putk: not confirmed - aborted\n");
+            goto out;
+        }
+    }
+
+    /* --- pass 2: write + verify each ESP volume --- */
+    st = gBS->LocateHandleBuffer(2 /* ByProtocol */, (EFI_GUID *)&k_sfs_guid,
+                                 NULL, &nhandles, &handles);
+    if (st != EFI_SUCCESS) {
+        cprintf_attr(ATTR_ERR, "putk: volume list changed (%llx)\n",
+                      (unsigned long long)st);
+        goto out;
+    }
+    for (UINTN i = 0; i < nhandles; i++) {
+        if (!esp_has_bootfile(handles[i]))
+            continue;                   /* not an ESP for us */
+        if (esp_write_file(handles[i], "putk", k_kernel_path, buf, size)
+                == EFI_SUCCESS)
+            n_ok++;
+    }
+    gBS->FreePool(handles);
+
+    if (n_ok != n_esp) {
+        cprintf_attr(ATTR_ERR,
+            "putk: wrote %u of %u volumes - check the failures above\n",
+            (UINT32)n_ok, (UINT32)n_esp);
+        goto out;
+    }
+    cprintf_attr(ATTR_SYS,
+        "putk: wrote \\KERNEL.BIN to %u volume%s - boot it with "
+        "`bootk`\n", (UINT32)n_ok, n_ok == 1 ? "" : "s");
 
 out:
     if (buf)
