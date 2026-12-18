@@ -520,10 +520,12 @@ const console_backend_t gfx_backend = {
 /* v1.0 handoff (bootk): describe the live framebuffer to the kernel.
  * The fb pointer is its own physical address - the preloader renders
  * through the firmware's identity map, so VA == PA here - and stride
- * is bytes per line (32-bit pixels). Returns 0 when no usable
- * framebuffer exists (a serial-only machine hands off with fb 0/0). */
+ * is bytes per line (32-bit pixels). The masks are the active mode's
+ * PixelBitMask fields (handoff v2); zero for RGBX/BGRX formats. Returns
+ * 0 when no usable framebuffer exists (a serial-only machine hands off
+ * with fb 0/0). */
 int gfx_fb_info(UINT64 *phys, UINT32 *w, UINT32 *h, UINT32 *stride,
-                UINT32 *fmt)
+                UINT32 *fmt, UINT32 *rmask, UINT32 *gmask, UINT32 *bmask)
 {
     if (!gop || !gop->Mode || !gop->Mode->Info || !fb ||
         !gfx_hres || !gfx_vres)
@@ -534,5 +536,8 @@ int gfx_fb_info(UINT64 *phys, UINT32 *w, UINT32 *h, UINT32 *stride,
     if (h)      *h      = (UINT32)gfx_vres;
     if (stride) *stride = pix_per_scan * 4;
     if (fmt)    *fmt    = gop->Mode->Info->PixelFormat;
+    if (rmask)  *rmask  = (pix_fmt == 2) ? pix_info.RedMask   : 0;
+    if (gmask)  *gmask  = (pix_fmt == 2) ? pix_info.GreenMask : 0;
+    if (bmask)  *bmask  = (pix_fmt == 2) ? pix_info.BlueMask  : 0;
     return 1;
 }

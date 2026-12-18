@@ -20,12 +20,17 @@ SECTIONS
 
     /* .bss is NOLOAD: the flat file stops after .data, and the entry
      * stub zeroes this range (including the static stack) before
-     * switching rsp to it */
+     * switching rsp to it. The whole kernel - file plus .bss - must
+     * stay inside the 2 MiB window the preloader reserved at
+     * VELOX_KERNEL_PHYS (src/handoff.h); M2.1's PMM bitmap and page
+     * tables live here, so the guard is load-bearing. */
     .bss (NOLOAD) : {
         __bss_start = .;
         *(COMMON)
         *(.bss*)
         __bss_end = .;
+        ASSERT(__bss_end <= 0x400000 + 0x200000,
+               "kernel .bss overflows the 2 MiB window");
     }
 
     /DISCARD/ : { *(.comment*) *(.note*) *(.eh_frame*) }

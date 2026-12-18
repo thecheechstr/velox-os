@@ -39,7 +39,8 @@ static const char *const k_paths[] = {
 };
 
 extern void bootk_jump(UINT64 entry, UINT64 arg);   /* stubs.S */
-extern int  gfx_fb_info(UINT64 *, UINT32 *, UINT32 *, UINT32 *, UINT32 *);
+extern int  gfx_fb_info(UINT64 *, UINT32 *, UINT32 *, UINT32 *, UINT32 *,
+                        UINT32 *, UINT32 *, UINT32 *);
 
 static int ranges_overlap(UINT64 a0, UINT64 a1, UINT64 b0, UINT64 b1)
 {
@@ -238,7 +239,8 @@ static void bootk_go(UINT64 ksize, const char *from)
     h->kernel_phys = VELOX_KERNEL_PHYS;
     h->kernel_size = ksize;
     if (!gfx_fb_info(&h->fb_phys, &h->fb_width, &h->fb_height,
-                     &h->fb_stride, &h->fb_pixfmt))
+                     &h->fb_stride, &h->fb_pixfmt,
+                     &h->fb_red_mask, &h->fb_green_mask, &h->fb_blue_mask))
         h->fb_phys = 0;                    /* serial-only handoff */
 
     cprintf_attr(ATTR_SYS,

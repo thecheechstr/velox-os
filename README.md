@@ -113,6 +113,19 @@ qemu-system-x86_64 -machine q35 \
 | `reset`     | warm reboot via UEFI ResetSystem (`reboot` alias)    |
 | `halt`      | stop the CPU                                         |
 
+### Kernel shell (after `bootk`)
+
+| command       | description                                          |
+|---------------|------------------------------------------------------|
+| `usb`         | enumerate + list EHCI USB devices (root + hub children) |
+| `usb poll`    | start the periodic schedule; deliver interrupt reports (keys, mouse) to the console |
+| `usb led [n]` | HID SET_LED (n: bit0 caps, bit1 num, bit2 scroll), bracketed by class GET_REPORT readbacks — hands-off control-path check |
+| `usb gr [wValue]` | raw class GET_REPORT (wValue = report type\<<8\|ID; default 0x0100 = input report) |
+| `usb htest`   | diagnostic: schedule the hub's status EP, force a port change, report if the periodic walker delivers it |
+| `usb ltest`   | diagnostic: run the real interrupt-IN qTD on the keyboard's own qH + a fresh one; per-phase verdict (HC-never-visits vs NAKs vs works) |
+| `usb devdump` | raw device-slot table (used or not) — a vanished device shows with its exact state |
+| `usb ptest <step>` | split-pipeline diagnostics on the behind-hub keyboard: `pre` state dump (cmd/sts, qH/qTD tokens, hub port status), `poff`/`pjoin` PSE off / re-join armed, `a`/`b`/`b2` GET_DESC / spec / legacy EP1 clear, `t` request-shape token tour (kbd + mouse), `s`/`g` EP1 GET_STATUS halt probe, `m` mouse qH/qTD dump + 5 poll rounds, `f` SET/CLR-FEATURE round-trip halt witness, `c` clean poll |
+
 ### Line editing
 
 - **History**: up/down arrows walk the last 16 commands. Typing after
@@ -208,7 +221,9 @@ The `bootk` command is the one-way door between them.
   and switches to the kernel's own static stack (`kern/entry.S`), then
   `kmain` validates the handoff, reports it over a standalone polled
   16550 driver (`kern/kser.c` — no shared code with the preloader),
-  and halts. M2 adds the interactive kernel (PMM rebuild, gfx, input).
+  and halts. M2.1 (2026-12-13) turns this into the working foundation:
+  own page tables + CR3 switch, bitmap PMM, framebuffer text console,
+  kernel printf, serial shell, PCI enumeration - see Verification.
 - **Disk tooling** (`src/gpt.c`): `fdisk`, which builds a complete GPT
   from scratch: protective MBR, primary header + 128-entry array at the
   front, backup header + array at the back. The layout is fixed — a
@@ -565,6 +580,108 @@ hardware:
   `\EFI\BOOT\BOOTX64.EFI` reads back at 96256 B with the conventional
   `.`/`..` entries. IDENTIFY still answers empty on this controller
   (known limitation; capacity falls back to the GPT).
+- **M2.1 kernel foundation — QEMU gate 14/14** (2026-12-13): the
+  kernel stops borrowing the preloader's machine and owns it. Handoff
+  v2 adds the GOP colour masks (struct size pinned at 208 B across
+  v1/v2 - the masks reuse v1's `reserved[0..3]`, so the frozen v1 USB
+  stick preloader can still deliver a v2 kernel over serial). The
+  kernel builds its own identity page tables (2 MiB pages, CR4.PSE,
+  CR3 switched and proven by re-reading the handoff magic through the
+  new map), a bitmap PMM over the handoff memmap (16 GiB window;
+  OVMF reports `VirtualStart == 0`, treated as identity), a GOP
+  framebuffer text console sharing the generated 8x16 font, a kernel
+  printf, a serial shell (`help`/`version`/`mem`/`pci`/`fb`/`halt`)
+  and PCI enumeration. The gate streams the kernel over `bootk serial`
+  and verifies the framebuffer with a QEMU-monitor screendump: eight
+  colour bars in exact palette order at the handed-over resolution.
+  UEFI pixel formats name channels from the least-significant byte
+  (fmt 0 = R at bits 0:7) - the bars caught the kernel's first
+  swapped-channel attempt. Preloader smoke gate re-run: 24/24.
+- **M2.2 AHCI + GPT in the kernel — QEMU gate 21/21** (2026-12-13):
+  the kernel drives its own disk. `kern/kakhi.c` ports the preloader's
+  AHCI driver onto kernel foundations (identity MMIO pointers, PMM DMA
+  buffers, TSC-bounded waits) keeping every quirk: engine reset after
+  an abandoned command, HBDS/HBFS bus-error checks, tolerant IDENTIFY.
+  `kmmu` grew a PCI BAR sweep - every assigned memory BAR is mapped
+  uncached at boot (the firmware memmap does not reliably describe
+  them), with the standard save/probe/restore sizing probe. `kern/kgpt.c`
+  scans the GPT (LBA 1 "EFI PART", entries at the header's own stride,
+  UTF-16 names); new shell commands `disk`, `lba N [M]` and `wtest`
+  (write/read/verify one sector in the raw data partition - the gate's
+  round-trip). The gate adds a QEMU AHCI controller (`-device ahci` +
+  `ide-hd` on qdisk.img) and checks IDENTIFY model, both GPT
+  partitions and the sector signatures.
+- **M2.3 EHCI + USB HID in the kernel — QEMU gate 34/34**
+  (2026-12-13): the kernel grows a USB stack. `kern/kehci.c` brings up
+  the EHCI controller (CAPLENGTH-relative opregs, HCRESET, frame list,
+  async schedule only - no periodic, no interrupts: everything is
+  polled) and enumerates root-hub-direct devices with a Linux-shaped
+  control-transfer engine (SETUP/DATA/STATUS phases re-armed through
+  one qTD, toggle rules per the spec). `kern/khid.c` decodes USB HID
+  boot-protocol reports (keyboard 8 B, mouse 4 B) and drives a 16x16
+  save/restore cursor on the framebuffer console. Shell: `usb` (scan +
+  list) and `usb poll [s]` (arm interrupt qTDs, decode events). The
+  gate adds `-device usb-ehci` with `usb-kbd`/`usb-mouse`, injects
+  `sendkey`/`mouse_move`/`mouse_button` through the QEMU monitor and
+  verifies the events on the serial shell plus the cursor position in
+  a screendump. Three driver bugs cost debug cycles, each documented
+  in AGENTS.md: PORTSC write semantics (a bare RWC ack clears PED),
+  qH overlay arming (execute via next_qtd, not cur_qtd), and the
+  handoff's byte-unit fb_stride vs pixel indexing.
+- **M2.3 real-hardware EHCI bring-up — enumeration works on the
+  i5-2400** (2026-12-14): the real EHCI (00:1a.0, 8086:1c2d) raised
+  HSE milliseconds after every ASE-on, invariant to schedule contents
+  (runs 6-19: NULL list, dummy qH, LIST_END overlay, parked qTD - all
+  identical, the qTD never once executed). Root cause (run 20): the
+  ICH's async walker DMA-fetches a LIST_END (0x1) pointer as a
+  physical address wherever it appears in a followed pointer - the
+  tail qH's `next` link included - and master-aborts on the fetch.
+  Fix: ring the async chain (tail qH -> head | QH_NEXT_TAG) instead of
+  LIST_END-terminating it; QEMU's walker tolerates both (circle
+  detection), so the gate stays green either way. The cleaned kernel
+  then enumerated the machine's internal hub (8087:0024, addr 1,
+  high-speed) on the first `usb` scan. Two more real-ICH quirks
+  fixed/documented on the way: an ASE 0->1 write while RUN is on
+  clears ASYNCLISTADDR (so the enable is halt -> write ALIST ->
+  RUN|ASE in one write), and a halted controller's MMIO reads return
+  garbage (a symptom of HSE, not a cause).
+- **M2.3 hub recursion + HSE recovery — one bad device no longer kills
+   the bus** (2026-12-14): the EHCI driver grows hub recursion (class
+   0x09 devices: GetHubDescriptor, per-port power/reset/GetPortStatus
+   with the Linux ch11 encodings; children's qHs carry the hub address
+   + port so the controller routes split transactions through the hub's
+   integrated TT; depth capped at 2). The machine's internal rate-
+   matching hubs (8087:0024, 6 and 8 ports, one per controller) now
+   enumerate on both controllers. A low-speed keyboard behind one RMH
+   STALLs every split descriptor read and, after the STALL storm,
+   escalates to a host system error (USBSTS.HSE — bit 4, *not* bit 3:
+   bit 3 is FLR, frame-list rollover, which toggles constantly in
+   normal operation; mixing the two up produced a false recovery
+   trigger in QEMU). HSE halts the controller (RUN cleared, HALT set,
+   ASYNCLISTADDR reads garbage) and takes the whole subtree down —
+   including a healthy flash drive on a neighbouring port. The fix:
+   ports whose device raises an HSE are marked bad and skipped on the
+   rescan, and the controller is recovered in place (HCRESET — which
+   also clears the poisoned queue-head cache — op-register re-init on
+   the dummy schedule, a settle wait, then a connect poll per root
+   port; after a halt the ports read CONNECT=0 with power on and the
+   attached hub's pull-up re-asserts a few hundred ms later on its own
+   — resetting a port before that wedges the hub again, so the reset
+   cycle is only the fallback).
+   Verified on the real machine: the keyboard's STALL storm no longer
+   reaches the flash — recovery marks the keyboard's hub port bad and
+   the rescan enumerates the 125f:db8a ADATA drive (3 devices total).
+   Budget: 2 recoveries per controller, bad marks boot-sticky (a port
+   that proves fatal is not retried until reboot). The same session
+   also fixed the keyboard itself: its STALL was our LS-split queue
+   head missing two fields Linux sets for every LS/FS endpoint behind a
+   TT — the C bit (epchar 27, "control endpoint, for TT") and a nonzero
+   high-bandwidth multiplier (epcap MULT=1; the spec calls a zero
+   multiplier "undefined results"). With both set the split SETUP
+   succeeds first try and the low-speed Dell keyboard (413c:2113)
+   enumerates with its interrupt endpoint; `usb poll` then runs clean
+   (idle NAKs park and re-arm, no controller wedge). High-speed qHs are
+   untouched (MULT=0 there is proven on this ICH).
 
 Development-harness notes: QEMU's TCG mode has known serial read
 glitches under fast load — use KVM; OVMF occasionally fails to load
@@ -633,6 +750,592 @@ retried).
   `fdisk`, `wipe` and `format` warn up front in that case; `reset`
   and re-run for a clean attempt.
 
+### USB (M2, real hardware / i5-2400)
+
+- **The ICH9's EHCI DMA is 32-bit only; the v12 32-bit wire pool fixed
+  the v8–v11 corruption.** Every queue structure and buffer the ICH
+  walks is a 32-bit PA field, so a page above 4 GiB is fetched from the
+  aliased low-word page. The general PMM scan (a page-index hint masked
+  by the word mask — a scrambled start) hands out 0x1_xxxxxxxx pages as
+  soon as its start wraps through the upper region. v9's "c1040000
+  double-alloc" was exactly that: the hub's qH at 0x0_c1040000 and the
+  ADATA's qTD at 0x1_c1040000 — two distinct pages the PMM never
+  double-allocated, one wire address; the ICH walked the qH image as a
+  qTD and DMA'd to the reinterpreted PAs, and the stray `.bss` writes
+  were the downstream damage. The fix (`ke_pool_*` in kern/kehci.c):
+  three below-4G pages, 128 B slots, one slot per qH (128 B), qTD
+  (64 B) and report buffer — unique wire PAs, no aliasing possible.
+  Freed slots are QUARANTINED until the next controller-reset thaw:
+  the ICH's PA-keyed qH cache survives only an HCRESET. Verified on
+  hardware (v12, 5 devices): every device's slot map unique,
+  contiguous, below 4G; zero REWRITE/ARM-ALIAS/alias evidence. The box
+  has ~811K free pages below 4G (`kpmm_free32_count` at USB init) —
+  the old "15 free pages" note was a misread of the scrambled
+  general-scan ORDER (15 below-4G pages in a row, then a jump to
+  0x1_01040000), not a budget.
+- **The ICH9's EHCI register map is the SPARSE 0.95 layout**, not the
+  packed 1.0 map Linux's headers imply: USBCMD 0x00, USBSTS 0x04,
+  CMDCFG 0x08, USBFN 0x0C, PERIODIC 0x14, ASYNC 0x18, CONFIGFLAG 0x40,
+  PORTSC 0x44+4p (Linux's packed map is ASYNC 0x14 / PERIODIC 0x18 /
+  ports 0x24+4p — wrong for this hardware, proven empirically on
+  ICH9+QEMU). The ALIST register (0x18) is written by the ICH itself —
+  it exposes the walker's position; no software write site can produce
+  its values.
+- **`EPCAP_MULT1` is bit 30 (0x40000000) in Velox**, not the spec/
+  Linux bit 15 (0x00020000). Splits work regardless (the ICH derives
+  the split decision from the epchar speed field and accepts bit 30);
+  `EPCAP_PORT` is 1-based (`EPCAP_PORT(port + 1)`).
+- **Two soft HSEs per boot are pre-existing and self-contained.** v10
+  and v12 both show identical pairs: an HSE latches on a child
+  device's FIRST transfer doorbell (v12: the G403, then the ADATA;
+  v10: the keyboard), sts 0x8029/0x802d (ASS|IAA|HSE|Err|NAK, no
+  FL-underrun), with the ring dump entirely valid (unique pool slots,
+  overlays repaired) → an ICH reposition-walk fault of unknown
+  mechanism. The transfer completes anyway (probe rc=0), later
+  doorbells are fine, enumeration completes. Two ICH soft-HSE
+  behaviours: the HSE bit self-clears with no W1C (no recovery write
+  ever runs on this path), and PSE is dropped by the fault and never
+  re-armed — the final state is periodic walker OFF (no
+  keyboard/mouse input after enumeration). PSE re-arm is a known gap;
+  hot-plug will need it.
+- **The KB216 STALLs two device-side requests, deterministically, on
+  every boot.** iProduct (string index 2) STALLs, so the product name
+  falls back to the VID/PID table ("Dell KB216 Wired Keyboard"); and
+  HID SET_LED (0x09) STALLs, so `usb led` cannot write the LEDs — the
+  KB216 does not implement that class request. Both are device firmware
+  behaviour, not a driver or TT fault: the control path itself is proven
+  by class GET_REPORT (input report, wValue 0x0100) returning rc=0
+  hands-off from a fresh boot. (GET_REPORT with wValue 0 — report type
+  0, invalid — also STALLs; the request type and wValue must both be
+  well-formed.) QEMU's virtual EHCI devices (0627:0001) are the mirror
+  image — they STALL string 0 itself and a STALLed SETUP can wedge the
+  control pipe — so the KB216's direct-0x0409 iProduct path is
+  device-specific and the gate's devices keep widx0-first.
+- **The hub's TT wedges on any STALLed split control transfer** and
+  stays wedged until cleared. The `kusb_ctrl` wrapper heals this
+  clear-first (Clear_TT_Buffer on the hub for the control EP0 and the
+  interrupt EP1, both directions, then CLEAR_FEATURE(ENDPOINT_HALT) on
+  the interrupt EP) and retries the transfer once. The heal is what lets
+  the iProduct STALL and the SET_LED STALL leave a usable TT instead of
+  poisoning every later transfer of that device.
+- **Zero-byte split-IN completions are normal ICH behaviour.** An idle
+  keyboard behind the hub produces ~1–2 zero-byte interrupt completions
+  per second under `usb poll` (19–30 during an ltest P1 window); the
+  report buffer is all zeros. Real key-press data was verified at
+  the board 2026-12-17: physical taps under `usb poll 30` decoded
+  to 53 named `key:`/`key up:` pairs and 103 mouse `dx/dy/dz`
+  deltas (wheel notches included), zero error lines — see the
+  M2.3b note, the fresh-boot input fix below, and Hot-plug (M2.3c).
+- **An HSE recovery can lose hub children until reboot.** When a
+  controller HSEs, `kusb_scan` frees the controller's devices and
+  re-enumerates; the root hub comes back, but a device behind it (the
+  keyboard) is not always re-found — its port's pull-up re-asserts
+  after the reset, later than the rescan's port check. The device then
+  shows as gone (`usb` lists fewer devices, `usb led` reports "no
+  keyboard") until a reboot re-enumerates it. This is why a
+  diagnostic that can trigger an HSE (an unscheduled `usb` rescan, or
+  `usb ltest`) can consume a boot's device state; a physical power
+  cycle is never needed — `reboot tf` (which lands in the preloader,
+  then needs the `bootk serial` kernel stream) or a full power cycle
+  restores it.
+- **Disconnect teardown quarantines the pool slots (hot-plug
+  milestone, 2026-12-17); the pool was sized for it (2026-12-17/18
+  churn soak).** The old `usb` scan released an unplugged
+  device's slot WITHOUT its queue-head slots, leaking them until a
+  controller-reset thaw (and leaving the qH linked in the periodic
+  ring - a walk of a dead qH is how the ICH raises HSE). `kehp_teardown`
+  now does the full job: (first, the re-plug-attach HSE fix - a
+  port reset of the now-empty hub port + a bounded qTD wait, see
+  the hot-plug detach bullet) periodic-ring removal +
+  `ke_periodic_rebuild` (PSE stop when the ring empties),
+  async-list removal, then `ke_pool_free` of all five wire slots
+  (cqh/cqtd/iqh/iqtd/rpt) - QUARANTINED, not handed back: the ICH's
+  PA-keyed cache may still write back into them, and `ke_pool_thaw`
+  at the next controller reset is what actually releases them. A
+  hub takes its children with it (recursion before the slot
+  memset). The churn soak (2026-12-17/18, three sessions, ~45 fast
+  unplug/re-plug cycles) sized the accounting: every teardown
+  quarantines 5 slots that ONLY a controller reset thaws, and a
+  failed attach attempt past `dev_alloc` burns its 5 - with the
+  old 3-page pool (96 slots) that exhausted at ~13-14 fast cycles
+  (the 2026-12-17 stress session had never hit it because its two
+  HSEs did controller resets that thawed the pool by accident).
+  The pool is now 16 pages = 512 slots (~97 churn cycles per boot;
+  64 KB of the 3.19 GB low RAM), the poller PARKS a
+  pool-exhausted port instead of retrying 1/s (one "pool exhausted
+  - port parked" per physical re-plug, silent otherwise - verified
+  through a 12 s hands-off window), and a manual `usb` spends the
+  shared 4/boot recovery budget on the controller reset that thaws
+  the pool and re-enumerates the parked port ("pool exhausted -
+  reclaiming via controller reset" - board-verified: full 5-device
+  topology back).
+- **The "kb216 EP1 is HALTed after a port reset" premise is REFUTED;
+  the kb216 ignores endpoint-recipient feature requests.** Fresh boot:
+  `usb ptest s` reads `GET_STAT EP1 rc=0 st=0000 (halted 0)`. The `f`
+  witness (SET_FEATURE halt, then GET_STAT, then CLEAR_FEATURE, then
+  GET_STAT) shows the SET_FEATURE never sets the halt bit — both
+  GET_STAT readbacks are 0 — so the kb216's PS/2-bridge firmware
+  ignores endpoint-recipient SET/CLEAR_FEATURE entirely (the same
+  firmware that STALLs iProduct and SET_LED). The old code's "clear
+  EP1 halt" paths (the speculative clear at enumeration, the on-error
+  clear) treated a disease this device does not have.
+- **Every control transfer ending on a zero-length status IN behind
+  this hub's TT fails with a 0x42 writeback.** `usb ptest t`/`f`
+  (2026-12-17): CLEAR_FEATURE EP1 (spec rt 0x01 AND legacy rt 0x02),
+  SET_FEATURE, even a malformed request (rt 0x03/req 0x00) — all
+  return tok `80000142` (complete-split posted, HALT, no IOC, no error
+  bits) on BOTH the kbd and the mouse, with the SETUP stage ACKing
+  clean. GET_DESCRIPTOR and the 2-byte GET_STAT (IN data stage)
+  complete on the same TT seconds before and after. The TT drops the
+  behind-hub status ZLP — the survivable form of the fix5-era
+  "complete-split posted with error" werr. Driver corollary: halt
+  state is READ with GET_STAT (the one behind-hub IN that reliably
+  completes), never inferred from a clear's rc.
+- **The FIRST periodic split IN after every PSE start misfires — and
+  the old error path turned that misfire into permanent starvation
+  (fixed 2026-12-17).** The first IN after a schedule (re)start fails,
+  non-deterministically per boot: kbd xacterr (`80000108`) or
+  0x42-halt (`00080182`); the mouse's first walk dberrs and sits
+  ACTIVE (`00080188`); every IN after the misfire delivers (18/18
+  across poll windows) — the HC/TT split pipeline warms up over the
+  first frame. The old code escalated on the FIRST failure: the EP1
+  halt clear (a request the TT 0x42s, above), the failed clear set
+  `tt_suspect`, and the device starved forever — with its EP1
+  provably not halted. The fix, one variable per step: (1) a warmup
+  window (`KUSB_INTR_WARMUP 4`) — failures inside it are plain
+  in-place re-arms, no control traffic into the TT; past it one
+  targeted clear per episode runs; (2) the clear's OUTCOME is
+  verified by GET_STAT readback (`ke_ep_halted`) instead of the
+  clear's rc — not halted → no suspect, still halted → suspect;
+  (3) the doorbell IAA cap 100 ms → 500 ms: the ack for a walk that
+  NAK-storms a split transfer regularly takes >100 ms on this ICH,
+  and the old bound + `hse_seen` set was a false alarm every time
+  that ALSO masked the genuine HSE transition check. One
+  tried-and-wrong variant to remember: retiring the mouse's page on
+  the stale qH-overlay dberr mirror loops forever — every re-join is
+  a full PSE restart, so the first-frame misfire re-fires on the
+  fresh page, burning a quarantined pool pair per round.
+- **Proven on the board (2026-12-17): fresh boot → `usb poll 5`
+  delivers 10 kbd idle reports with the first xacterr absorbed
+  silently; a 10 s soak is 22/22 kbd reports, zero error lines; the
+  mouse qTD sits hot in NAK-retry (rc=-2 — the mouse reports only on
+  motion, move it under `usb poll` to see data). The QEMU gate is
+  green 54/54 on the fixed production path. `usb ptest` is the
+  diagnostic suite that root-caused this (see the kernel shell
+  table): `pre`/`poff`/`pjoin` state and schedule control,
+  `a`/`b`/`b2` request legs, `t` the request-shape token tour,
+  `s`/`g`/`f` the EP1 halt witness, `m` the mouse dump, `c` a clean
+  poll.
+
+ ### Hot-plug (M2.3c, real hardware / i5-2400)
+
+ A device plugged or unplugged at any time is detected, enumerated, or
+ torn down automatically - no manual `usb` rescan. (2026-12-17.)
+
+ The detector is `kusb_hp_poll`, called from the `kshell_run` idle
+ loop at ~1 Hz (`ktime_us()` throttled). Shell context is the only
+ context the USB stack is safe in (single-threaded, shared control
+ pages, bounded spin waits), and the shell loop is the kernel's
+ "between work" state - `kcon_getc` is non-blocking, so the loop
+ spins idle and the poller runs there. Consequence: detection is
+ deferred across a long-running command (there is no scheduler yet -
+ M3); a plug that lands mid-`usb poll` is seen when the command
+ returns. The poller does NOT auto-arm the tick (the tick stays
+ opt-in; the gate's tick phase runs both lapic and icw handoffs, and
+ an auto-arm would double-deliver).
+
+ Detection model, per port:
+
+ - **Root ports** are PORTSC MMIO (no wire traffic): the poller acts
+   only when the connect-status change bit (CSC) is set, verifies the
+   current connect state against the device table, and W1C-acks the
+   change with the RWC mask after acting (or dropping a bounce).
+   HCRESET clears the latches, so a boot with devices already present
+   is quiet - the first `usb` scan still does the initial
+   enumeration, exactly as before.
+ - **Hub ports** are one GetPortStatus per port per second. On this
+   board every physical connector sits behind the internal
+   rate-matching hubs (the root ports only ever see the hubs
+   themselves), so the hub path is where real plugs land. The
+   response's change word latches any connect change, but per USB
+   2.0 11.24.2.7.2 it is cleared ONLY by
+   ClearPortFeature(C_PORT_CONNECTION) or a hub reset - NOT by the
+   GetPortStatus read - so after a port's first event the latch
+   goes stale and the early-out filter stops filtering on it. The
+   real gate is the state compare (connected vs the device
+   table), which is self-stabilising: after an attach every later
+   poll on that port is a no-op, and the same after a teardown. A
+   change whose state is back to the old value (a sub-second
+   bounce) is verified and dropped. The spec's
+   ClearPortFeature ack is deliberately not issued (events are
+   rare, and every such control 0x42s its status ZLP on this TT).
+   Hubs come from the device table, so a hub is pollable only
+   after it is enumerated. A device that stays connected but never
+   enumerates is retried once per second and each failed attempt
+   past `dev_alloc` burns its 5 pool slots (the pages stay
+   allocated - the ICH's PA-keyed qH cache). The 2026-12-17/18
+   churn soak proved the end state of that burn (a 3-page test
+   pool ran out at ~14 fast cycles) and both ends are now
+   handled: on a pool-exhausted attach failure the port is PARKED
+   (one print, no 1/s retry storm - it retries on a real
+   disconnect/connect edge), and a manual `usb` spends the shared
+   4/boot budget on the controller reset that thaws the pool, so
+   the parked port re-enumerates right after (see the pool bullet
+   in Known limitations).
+
+ On a verified change the two directions run the recipes the scan
+ already proved:
+
+ - **attach**: 200 ms debounce re-read (a real pull-up stays, a
+   bounce drops), then the scan's own per-port recipe - root:
+   `ke_port_up` (reset + power + PED) + `enumerate_dev`; hub:
+   `kehub_port_attach`, the boot sweep's per-port body extracted
+   verbatim (power + reset + enumerate, prints preserved), so a hot
+   attach is byte-identical to a cold one. A device that enumerates
+   as a hub gets its own ports swept (and polled) too.
+ - **detach**: `kehp_teardown` - FIRST (2026-12-17/18, closes the
+   re-plug-attach HSE, issue (a)): a port reset of the now-EMPTY
+   hub port (the boot sweep's own `hub_port_reset` recipe,
+   hub children only) kills the in-flight transfer on the wire,
+   then a bounded `ke_qtd_wait` (500 ms) lets the device's
+   interrupt qTD leave ACTIVE (`ke_qtd_park` on timeout). Only
+   THEN the schedules change: periodic-ring removal +
+   `ke_periodic_rebuild` (the spec-4.6 PSE stop when the ring
+   empties), async-list removal if present, `ke_pool_free` of all
+   five wire slots (cqh/cqtd/iqh/iqtd/rpt) QUARANTINED until the
+   next controller-reset thaw (see the pool bullet below), slot
+   zeroed; a hub takes its children with it (recursion before the
+   memset). The ordering is the fix: the rebuild's full halt
+   (USBCMD 0) used to land 4 ms after the unplug with the
+   NAK-retrying split still in flight - the suspected HSE
+   escalation. The rebuild now always sees a quiet port, exactly
+   the state the boot sweep (same recipe, never HSE'd) runs.
+   Board-verified over three churn sessions (~45 fast
+   unplug/re-plug cycles, zero HSEs, zero parked qTDs).
+
+ Protection rules: a LIVE device's port is never reset (port reset
+ drops it to address 0 / unconfigured - this is what keeps the
+ ADATA drive, the kbd and the mouse untouched by the poller and by
+ any `usb` rescan); the teardown's port reset is the exception by
+ construction - it runs on a port the poller just verified is
+ EMPTY (the device it served is being torn down), which is exactly
+ the state the attach recipe and the boot sweep run. And a change
+ event with no state mismatch does nothing.
+
+ **HSE auto-recovery** (same day - closes the "poller is blind
+ after an HSE" gap the stress session exposed): a Host System Error
+ takes the whole controller down (every port read after it is
+ garbage), and the old poller deliberately skipped a halted
+ controller - so the re-plug that HSE'd mid-attach sat undetected
+ until a human typed `usb`. The poller now closes that: per
+ controller, before its port loop, it checks the same condition a
+ mid-sweep HSE leaves behind (`kehc_halted` - the latched HSE/HALT
+ status bits - or `recover_pending`) and, once per episode, runs
+ the proven recovery from the idle loop: `kusb_scan`'s bounded
+ recover+rescan (`kehc_recover`'s controller reset + settle + the
+ rescan), on the SAME boot-sticky budget manual scans use
+ (4/controller, shared, `g_recovers`) so a still-flapping port
+ cannot loop controller resets - when the budget is spent the
+ poller parks with a one-time warning
+ (`HSE - recovery budget spent (4/boot, shared with 'usb') -
+ reboot`) and a manual `usb` or reboot is needed again. Print:
+ `HSE - auto-recovery (poller)`. Real-hardware trigger for the full
+ path: `usb hse [n] [addr]` - poisons the first live qH's
+ next-qTD pointer with a bad PA and rings the doorbell; on the ICH
+ the walker's qTD fetch master-aborts the bad pointer and the HSE
+ latches (deterministic). The default is 0xF0000000,
+ board-VERIFIED on this machine (2026-12-17): the preloader `map`
+ puts the top of the low RAM at 0xC7B4B000 on this 16 GiB board,
+ and the 3.75 GiB boundary sits UNMAPPED inside the 32-bit MMIO
+ hole, so the fetch aborts (sts 0x9019/0x901d, HSE+HALT, on both
+ controllers). It is a heuristic for THIS board's hole, not a proof
+ for others - pass an explicit addr elsewhere and scan the hole.
+ Misses observed here: 0xC7B50000 (the RAM-top sliver is owned)
+ and 0x1 (the IVT is RAM - reads fine); the PCI-config window
+ 0xFFFE0000-0xFFFFFFFF is no hole either (a master read there
+ decodes as a config access and returns data, no abort). A RAM
+ address is the dangerous one: the fetch succeeds and hands the
+ walker a garbage qTD (a random DMA, not an HSE) - the original
+ 0xDEADBEE0 default was exactly that on this board. The value must
+ be EVEN (the walker's pointer-validity check is bit 0; an odd
+ value is a LIST_END-like terminator and is skipped). QEMU 10.2.1
+ can never latch an HSE that way: its EHCI `get_dwords` ignores
+ the DMA read's return value, so a bad descriptor fetch silently
+ zero-fills (verified in the 10.2.1 source - the only HSE raise in
+ that build is a NULL address space). The gate therefore uses the
+ synthetic twin `usb recover [n]`, which sets the same
+ `recover_pending` condition and exercises the identical poller
+ code.
+
+ Verified: QEMU gate green (65-67 checks - the count varies with
+the gate's bootk retry path; 67/67 on the 2026-12-18 shipping
+binary) incl. a hot-plug phase (monitor
+ `device_add usb-mouse` on a free root port -> debounce + reset +
+ enumerate -> `usb` lists 3; `device_del` -> disconnect + teardown
+ prints (the new port-reset line is skipped for root-direct
+ devices) -> `usb` back to 2; QEMU emulates no hubs, so the hub
+ path is board-only) and an HSE auto-recovery phase (`usb recover
+ 0` -> NO `usb` -> `HSE - auto-recovery (poller)` + `recover: done`
+ + the poller's own rescan back to the 2-device baseline; the
+ recovery takes ~17 s there - `kehc_recover`'s per-empty-root-port
+ CONNECT polls - and the gate's quiet window is sized to beat
+ that).
+ Real board (2026-12-17): fresh boot quiet (no
+ false hot-plug lines - HCRESET cleared both latch sets), a 120 s
+ idle soak with the full poller live (root CSC + 14 hub INs/s)
+ printed nothing, and `usb poll 10` still delivers the kbd idle
+ reports with the first-frame misfire absorbed by the warmup window.
+ Physical input was verified at the board under `usb poll 30`:
+ 53 named key press/release pairs (`key: a` ... `key up: y`) and
+ 103 mouse deltas (`dx/dy/dz`, wheel notches included) decoded from
+ real hands, zero error lines in 184 raw interrupt reports.
+ Physical plug/unplug was verified with the console captured
+ (2026-12-17 stress session): the kbd was moved hubport4 -> 0 -> 1
+ and the mouse unplugged/re-plugged on port5, all inside the
+ poller's 1 s period. Every detach printed `disconnected -
+ teardown` + `ring removed, 5 pool slots quarantined`; every
+ attach ran debounce + hub reset + enumerate (`connected -
+ enumerating` -> `port0.1: 413c:2113 ... kbd`). One first-attempt
+ attach FAILED (a SET_CONFIGURATION werr immediately after the
+ fresh port reset - the first-transfer-after-reset misfire family)
+ and the poller's per-second state retry succeeded on the next
+ cycle, exactly as designed. TWO HSEs occurred in the session,
+ both with the same signature (IAA >500 ms, control stuck
+ ACTIVE) and both tied to a re-plug's attach recipe (port reset
+ + first control on a port that just saw an unplug): one during
+ the rapid churn, one when the mouse was unplugged and re-plugged
+ afterwards. The second one left the re-plug unattached until the
+ next `usb` ran the proven HSE recovery (controller reset +
+ rescan) - the poller then deliberately skipped a halted
+ controller and had no self-recovery path; the HSE auto-recovery
+ above closes exactly that gap (same day);
+ after the recovery all 5 devices were back at the correct
+ physical topology (kbd port1, mouse port5, ADATA port6) and key
+ taps (d/g/h) plus a mouse click decoded clean. The ADATA port
+ was never touched by any of it (live-device rule).
+
+ HSE auto-recovery was board-verified the same day (2026-12-17)
+ with the real trigger: a 32-bit hole scan first (the preloader
+ `map` puts the top of the low RAM at 0xC7B4B000 on this 16 GiB
+ board; the trigger gap is 0xF0000000, the unmapped 3.75 GiB
+ boundary - 0xC7B50000 is owned, 0x1 is IVT RAM, and the
+ 0xFFFE0000+ PCI-config window returns data instead of aborting,
+ which is why the default is board-specific and overridable).
+ `usb hse 0` and `usb hse 1` each latched a real HSE (sts 0x9019 /
+ 0x901d: HSE+HALT) and the poller auto-recovered BOTH controllers
+ with no `usb` typed: controller 1's full device set (kbd
+ hubport1, mouse hubport5, ADATA hubport6) re-enumerated through
+ the proven reset+rescan. Input decoded clean after the recovery
+ (138 lines - keys with press/release, mouse deltas, wheel
+ notches - zero error lines), a physical mouse unplug/replug on
+ hubport5 ran the normal poller path hands-off (teardown ->
+ debounce -> hub reset -> enumerate), and the budget guard was
+ driven to 4/4: the 5th trigger printed the one-time
+ "recovery budget spent" warning and parked the controller (the
+ manual `usb` shares the budget and gives up too; a reboot
+ resets it - the post-test deploy did exactly that).
+
+ **Re-plug-attach HSE, fixed** (was open issue (a), closed
+ 2026-12-17/18): the stress session's two HSEs both followed a
+ physical unplug whose port immediately ran the attach recipe -
+ and the teardown that ran on the unplug was the escalator: it
+ changed the schedules (the rebuild's full halt, USBCMD 0) with
+ the yanked port's NAK-retrying split still in flight, past the
+ 4 ms spec-4.6 grace window. The boot sweep runs the SAME attach
+ recipe on quiet ports and never HSEs, which is what pointed at
+ the port state. The fix makes the teardown leave a quiet port
+ behind, BEFORE any schedule change: a port reset of the now-empty
+ hub port (the boot sweep's own `hub_port_reset` recipe) + a
+ bounded 500 ms wait for the interrupt qTD to leave ACTIVE (park
+ on timeout) - the driver already had both primitives, the
+ teardown just wasn't using them. Board-verified over three churn
+ sessions (~45 fast unplug/re-plug cycles, including the exact
+ unplug-then-immediate-re-plug timing that HSE'd before): zero
+ HSEs, zero auto-recoveries, every teardown printed its port
+ reset, no qTD ever needed the park. The same soak exposed the
+ pool-exhaustion corner (see the pool bullet in Known
+ limitations) - now handled with the 16-page pool, the parked
+ port, and the `usb` controller-reset reclaim.
+
+ ### Tick (M2.4, real hardware / i5-2400)
+
+ The preloader's `traps_ticks_enable()` was disabled for this board
+ (live tick destabilised the PRE-ExitBootServices state: polled-serial
+ corruption, gfx glitches, reset hangs — see Known limitations), and
+ v0.7/v1.0 therefore ship interrupt-free. M2.4 moves the tick to the
+ kernel side (the kernel owns the IDT, the 8259A, the 8254 and the
+ LAPIC after ExitBootServices) and proves it on the real board. The
+ investigation ran v12→v20 (2026-12-16/17); each version changed
+ exactly one variable:
+
+ - **The firmware leaves IRQ0 UNMASKED with a tick PENDING since
+   boot.** Read-only snapshot at kernel start (reproducible,
+   `tick: fw IMR` line): master IMR `m=0xfb` (only bit 0 clear —
+   IRQ0 live), slave `s=0xff`, port 61 `0x2c`. The preloader's PIT
+   is running at 1 kHz the whole time, so by the time the kernel
+   does its first `sti` a tick has been waiting behind IF=0 for
+   ~10 s. QEMU/OVMF by contrast leaves `m=0xff s=0xff` port61
+   `0x30` — IRQ0 masked, no pending tick. Anything that "just
+   works" under the gate and dies here is a firmware-state
+   difference.
+ - **v12 (full 8259A re-init, manual EOI, EOI from the ISR):
+   triple-fault on the FIRST tick delivery**, after every 8259
+   write in the shell context had completed ("tick: on" landed).
+   The QEMU gate passed it 45/45. Note: the preloader's
+   `traps_ticks_enable` is byte-identical to this ICW sequence and
+   was NEVER run on this board — it was disabled for exactly this
+   instability — so "the preloader's proven recipe" was a
+   misread; it was never actually proven here.
+ - **`tick selftest` isolated the IST path: 1000/1000 on the real
+   board.** `int $0x20` self-interrupts (no 8259A involved)
+   exercise the IDT gate, the TSS/IST1 stack switch, the stub
+   unwind and the C handler — the v12 death is NOT the IST/TSS
+   path (v13/v14/v15 boots all show 1000/1000).
+ - **v13 (minimal handoff: no ICW writes, IMR bit only) died a
+   controlled death: kexc #PF with `rip == cr2 == 0xcab753f8`,
+   not-present** — the boot-pending tick arrived at the
+   firmware's stale 8259 vector, not our gate. The 8259's vector
+   base is UNREADABLE on this board (no I/O port exposes it), and
+   `0xcab753f8` is a jump TARGET inside the firmware's dispatch,
+   not an IDT offset — no IDT entry has it.
+ - **The firmware's IDT holds a 16 B trampoline TABLE for
+   0x21–0x7F** (`tick idtdump`/`tick tramp`): 95 contiguous slots
+   at `0xcafe1228 + 16n`, each `50 53 b0 NN 48 bb ...` — push
+   rax, push rbx, load ITS OWN vector into AL, mov rbx imm64,
+   jump to a common dispatcher that selects the legacy handler by
+   AL. Static discovery of the base vector N is impossible from
+   the bytes (the handler is chosen inside the dispatcher) — and
+   unnecessary:
+ - **v16: arm `ktick_stub` on EVERY vector 0x20–0x7F at boot**
+   (ktick_init loop; the lines are all masked per the IMR
+   snapshot, the targets half-unmapped — overwriting is safe).
+   Whatever base the firmware left, the first tick lands on OUR
+   gate: v16 survived the first delivery (count 1) — but the
+   count then FROZE (1 → 1 over 3.5 s). That is the signature of
+   **manual-EOI mode**: the first delivery put IRQ0 in-service,
+   the line is inhibited, and without an EOI nothing more is
+   delivered. (QEMU auto-EOI would not show this — one more
+   firmware-state difference.)
+ - **v17 (EOI write from the ISR on every delivery):
+   triple-fault** — the same signature as v12. The discriminating
+   fact across v12/v17: 8259 writes from the SHELL context
+   complete fine (the entire ICW sequence, the stale-in-service
+   EOI line of the takeover), but the same EOI executed from
+   inside the IRQ0 ISR kills the board. The preloader's "SMI/PIC
+   virtualisation suspected" note is the standing suspect. Rule:
+   **the tick ISR must never write the 8259.**
+ - **v18 (full re-init into AUTO-EOI (ICW4 0x03), base 0x20,
+   PIC-free ISR, no EOI write anywhere): triple-fault on the
+   first delivery — like v12.** This is the decisive comparison:
+   v12 and v18 differ in EOI mode (manual vs auto) and in ISR
+   writes (yes vs none) — but both re-init the 8259 and both die
+   on the first delivery after the re-init, while v16 (no re-init)
+   survives delivery. So there are TWO independent fatal
+   patterns on this board: an 8259 write from inside the IRQ0 ISR
+   (v17; v12 also had it), and the first delivery after a full ICW
+   re-init (v12, v18) — the re-init itself poisons delivery,
+   whatever the EOI mode. The only proven-safe delivery state is
+   the firmware's own ICW state (v16).
+ - **v19 (the v16 handoff + a SHELL-LOOP EOI — `kshell_run` sends
+   one non-specific EOI per counter advance): memory scribble +
+   triple-fault.** The v19 status line captured the corruption
+   first ("tick: on, 889682859 Hz, count -7736971209474317894" —
+   the ktick globals overwritten with random garbage within ~50 ms
+   of the first delivery), then the board died. This completes the
+   8259 rule set: **an EOI while the line is in service is fatal
+   from EVERY context** (ISR: v12/v17; shell: v19) — the
+   SMI/PIC virtualisation (the preloader's note) fires on the I/O
+   port write itself, and the SMI stack (TSS.RSP0) is independent
+   of the caller, so no context or cli wrapping can fix it. With
+   it: the 8259 can deliver **at most one tick per boot** on this
+   board (delivery under the firmware's state is safe — v16 — but
+   the manual-EOI in-service latch can never be cleared).
+ - **v20: the ship handoff — the LAPIC timer, the 8259 bypassed
+   entirely.** Periodic local-APIC timer, fixed delivery to vector
+   0x30 (ktick_init arms ktick_stub on every vector 0x20–0x7f, so
+   the gate is already there), EOI from the ISR by a zero-write to
+   the DEDICATED EOI register — xAPIC MMIO offset 0x0B0 / x2APIC
+   MSR 0x80B (NOT the SVR at 0x0F0: a zero-write there would clear
+   the software-enable bit) — standard LAPIC usage, and a
+   DIFFERENT surface from the virtualised 8259 I/O ports. The
+   handoff masks the firmware's live IRQ0 (the PIT is still at
+   1 kHz: an unmasked line would keep delivering and re-arm the
+   fatal path) — legal only on a fresh line (the one-shot latch:
+   once any 8259 handoff ran this boot, the in-service line cannot
+   be proven clear, so the kernel refuses further handoffs until
+   reboot). Register access is MODE-TRANSPARENT (lapic_rd/lapic_wr):
+   the register layout is identical in xAPIC and x2APIC, only the
+   surface differs — in x2APIC the register at xAPIC offset `off`
+   is MSR 0x800 + (off >> 4) (the x2 space is compressed 4:1:
+   SVR 0x0F0 → 0x80F, EOI 0x0B0 → 0x80B, Timer LVT 0x320 → 0x832).
+   ktick_init probes the APIC base MSR (0x1B) and FOLLOWS the mode
+   the firmware left. The bit order is the OPPOSITE of the
+   intuitive one: **bit 10 = EXTD (x2APIC), bit 11 = EN (global
+   enable)** — a swap of the two cost a session detour: the
+   "x2APIC under the gate" forensics was a phantom, the "switch
+   write" had been fine, the "enable write" #GP was actually
+   setting EXTD while enabled (illegal), and the x2-register MSR
+   #GPs were reads of x2-only MSRs while the CPU sat in xAPIC. In
+   reality OVMF (gate AND this board) leaves the APIC ENABLED IN
+   XAPIC all along (base 0xFEE00000, EN=1, EXTD=0), so the normal
+   path writes no MSR at all: MMIO access, verify/set the SPIV
+   software-enable (SVR bit 7). The x2APIC case is handled as a
+   robustness fallback and is untestable under the gate (KVM #GPs
+   the x2 register MSRs): there the base MSR is never written (an
+   EN/EXTD combo write #GPs, SDM 10.12.5) and the SPIV
+   software-enable is SVR bit 9 via MSR 0x80F. The boot print
+   `tick: apic x2=<d> base=0x%llx enabled=<d>` (x2 adds
+   "(msr access)") pins the end state (the gate and the deploy
+   check it: enabled=1, base=0xfee00000). kmmu maps the
+   0xFEE00000 window unconditionally (the architectural xAPIC
+   base, fixed on every xAPIC-mode CPU; the UEFI memory map calls
+   it Reserved, not MMIO — without the mapping the timer's MMIO
+   access would #PF). The timer clock is assumed 100 MHz (the
+   tick/soak rate tolerance 0.4×–2.5× covers 40–250 MHz; TSC
+   calibration is the follow-up). `tick <hz> lapic` is this
+   handoff; bare `tick <hz>`
+   (minimal: the v16 one-shot 8259 state), `tick <hz> icw` (the
+   full re-init — the only QEMU-safe 8259 handoff: OVMF leaves the
+   base unset, so the gate pins it; fatal on this board) and
+   `tick <hz> vec N` are A/B diagnostics. `tick selftest` is safe
+   with a live tick (the ISR's only device write is the LAPIC EOI).
+ - **The two QEMU root causes that blocked the v20 verification —
+   both in the stub, both found via the parked-guest forensic
+   dumps read through the QEMU monitor (`xp`/`info registers`
+   while the guest sits in the kexc park loop):** (1) the stub
+   IRETs into the interrupted context but only saved RBP — it used
+   RDI itself and the C handler clobbers RAX/RCX/RDX/RSI/R8–R11;
+   a tick landing between a scratch load and its use mangled
+   shell state (console bytes, line assembly, wild .bss stores).
+   Fixed by saving all nine SysV caller-saved GPRs around the C
+   call. (2) The unwind epilogue restored RSP from RBP with the
+   wrong offset (`lea -16(%rbp)` where the frame top sits at
+   RBP − 88 — rbp push + nine scratch + err + vec = 12 qwords
+   below the entry RSP): the ten pops then walked UP through the
+   CPU's interrupt frame into the TSS, and the iretq popped TSS
+   bytes as the return frame (RIP 0x533010<<32, CS 0) — a
+   reproducible #GP(0) at the stub's own iretq with fault RSP
+   0x533030 (TSS+0x20); one IST-delivered tick is enough, no
+   nesting. The 100 Hz 8259 gate tick (v19) rarely hit (1) at its
+   rate and passed the gate; (2) arrived with the (1) fix itself
+   and the LAPIC tick (~1–3 kHz emulated under the gate) hit it on
+   the first delivery.
+ - **The result (2026-12-17): the tick is proven on the real board
+   via the LAPIC.** After the v20 deploy, `tick 100 lapic` was
+   accepted and the FIRST real LAPIC delivery landed clean (no
+   triple-fault, no reboot — the board's 8259/SMI virtualisation
+   does not reach the LAPIC MMIO surface). Counter rate: 346/347
+   (99.7%) over the 3 s tick-phase window, and 59975/60111 (99.8%
+   of 100 Hz) across the full 10-minute user-approved soak — the
+   100 MHz bus-clock assumption is essentially exact on this board
+   (TSC calibration remains the follow-up). The 600 s soak window
+   was serial-silent: no kexc dump, no HSE, no panic, no watchdog
+   text. With IF=1 the full USB scan enumerated all 5 devices
+   (both interrupt endpoints live) both with the tick ON and after
+   the clean `tick off` (IRQ0 masked, IF cleared). The real-
+   hardware tick milestone is done: PIT/8259 exhausted on this
+   board (v12–v19), the ship path is the LAPIC timer.
+
 ## Roadmap
 
 - [x] v0.1 — UEFI app: console GUI, shell, PMM, heap, CPUID, TSC
@@ -655,5 +1358,67 @@ retried).
     BlockIO only; QEMU-gated 34/34 including the mandatory `reset`
     before `flashdisk`; real-hardware verified 2026-12-13 (931 GiB
     wipe, 2-volume flashdisk, boot-from-stick + `disk`/`ls` checks)
-  - [ ] M2 — kernel PMM rebuild, gfx, input (interactive kernel)
+  - [x] M2.1 — kernel foundation: own page tables (identity, CR3
+    switch), bitmap PMM from the handoff memmap, GOP framebuffer text
+    console (handoff v2 colour masks), kernel printf, serial shell,
+    PCI enumeration; QEMU gate 14/14 incl. screendump-verified colour
+    bars; preloader smoke gate re-run 24/24 (2026-12-13)
+  - [x] M2.2 — AHCI kernel driver (port of src/ahci.c: polling, DMA
+    reads/writes, IDENTIFY, engine-reset quirk), PCI BAR sweep in the
+    page tables (every assigned memory BAR mapped uncached), GPT
+    partition scan, `disk`/`lba`/`wtest` shell commands; QEMU gate
+    21/21 incl. a write/read/verify round-trip on the raw data
+    partition (2026-12-13)
+  - [x] M2.3 — EHCI + USB HID keyboard/mouse (+ cursor): polled EHCI
+     (async schedule, no interrupts), control-transfer engine, HID boot
+     protocol decode, framebuffer cursor; QEMU gate 36/36 incl.
+     monitor-injected key/mouse events and a screendump-verified
+     cursor (2026-12-13); real-hardware enumeration on the i5-2400
+     after the ring-the-async-chain HSE fix (2026-12-14)
+  - [x] M2.3b — real-hardware split IN pipeline + hands-off control path
+      (i5-2400, 2026-12-16): the low/full-speed interrupt-IN qH runs
+      through the ICH's EHI TT split schedule — ltest shows 19–30
+      keyboard reports with the qTD completing and re-arming, no key
+      press required. The control path is self-healing from a fresh
+      boot: a STALLed behind-hub control transfer wedges the hub TT, so
+      the `kusb_ctrl` wrapper clears the TT buffers (Clear_TT_Buffer,
+      control EP0 + interrupt EP1, both directions) then re-clears the
+      endpoint halt, and retries once. Class GET_REPORT (input report,
+      wValue 0x0100) returns rc=0 hands-off from boot. SET_LED is a
+      device-side STALL on the KB216 (it does not implement HID
+      SET_LED), so the control path is proven by GET_REPORT instead.
+      See Known limitations (USB) for the deterministic iProduct STALL,
+      the zero-byte split-IN completions, and the HSE-recovery rescan
+      gap (2026-12-16). The fresh-boot input regression found on top of
+      that (the first split IN after a PSE start misfires, and the old
+      error path turned it into permanent starvation) was root-caused
+      with `usb ptest` and fixed + board-proven 2026-12-17 (warmup
+      window + GET_STATUS-verified clear) — see Known limitations (USB).
+  - [x] M2.3c — hot-plug (2026-12-17, hardened 2026-12-17/18):
+    a 1 Hz poller in the shell idle loop watches every port -
+    root ports via PORTSC CSC, hub ports via GetPortStatus change
+    latches (this board's physical connectors all sit behind the
+    internal rate-matching hubs) - attach = 200 ms debounce + the
+    scan's own reset/enumerate recipe, detach = `kehp_teardown`
+    (EMPTY-port reset + bounded qTD wait FIRST, then periodic-ring
+    removal + PSE stop when empty + 5 pool slots quarantined +
+    slot release, a hub takes its children). Live devices are
+    never reset. HSE auto-recovery in the poller (shared 4/boot
+    budget with `usb`); pool sized for churn (16 pages/512 slots)
+    with a parked-port end state + the `usb` controller-reset
+    reclaim. Gate green (65-67 checks) incl. the monitor
+    device_add/del hot-plug phase; board: quiet fresh boot + 120 s
+    silent idle soak; physical input proven under `usb poll 30`
+    (53 named key press/release pairs + 103 mouse dy/dz deltas
+    from real hands); physical plug/unplug board-proven under
+    console capture (stress session + three 2026-12-17/18 churn
+    soaks: ~45 fast unplug/re-plug cycles, zero HSEs after the
+    re-plug-attach fix, pool-exhaustion corner exercised on a
+    3-page test build - parked port silent, `usb` reclaimed all 5
+    devices - and the 16-page build clean through 20+ cycles).
+    See Hot-plug (M2.3c) in Known limitations.
+  - [ ] M2.4 — xHCI on the same USB core
+  - [ ] M2.5 — USB mass storage (BOT)
+  - [ ] M2.6 — integration + real-hardware kernel run (serial delivery;
+    the USB stick is a frozen backup boot, contents off-limits)
   - [ ] M3 — own drivers (NVMe, ...), scheduler

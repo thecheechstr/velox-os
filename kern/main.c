@@ -1,141 +1,143 @@
 /*
- * Velox v1.0 kernel - M1 milestone: the machine is ours.
+ * Velox v1.0 kernel - M2.1: the machine is ours, and we run it.
  *
  * Entered by the preloader's bootk with RDI = the handoff page's
- * physical address (see src/handoff.h). No firmware in sight: the
- * handoff page - memory map, framebuffer, TSC calibration, firmware
- * identity - is the only record of the boot environment, read through
- * the inherited identity mapping. This milestone validates the
- * handoff, reports what it received, and parks; the interactive
- * kernel (PMM rebuild, gfx, input) starts at M2.
+ * physical address (see src/handoff.h). This milestone turns the M1
+ * "validate and halt" skeleton into a working kernel foundation:
+ *
+ *   1. validate the handoff (v1 or v2 - a v1 preloader, like the
+ *      frozen USB-stick one, simply hands over zero fb masks)
+ *   2. bring up the serial console - the lifeline
+ *   3. rebuild the physical memory manager from the handoff memmap
+ *   4. build the kernel's own identity page tables and switch CR3
+ *      (from here on the preloader's paging is gone for good)
+ *   5. light up the framebuffer console when one exists
+ *   6. report, then hand the machine to the serial shell
+ *
+ * M2.2 (AHCI) and M2.3+ (USB) build on exactly this.
  */
 #include <stdint.h>
 #include "handoff.h"
 #include "kser.h"
+#include "kcon.h"
+#include "kprintf.h"
+#include "kpmm.h"
+#include "kmmu.h"
+#include "kgfx.h"
+#include "kusb.h"
+#include "kpci.h"
+#include "kshell.h"
+#include "ktime.h"
+#include "kexc.h"
+#include "ktick.h"
 
 static void puts_hex(uint64_t v)
 {
-    static const char digits[] = "0123456789abcdef";
-    char buf[17];
-    int i;
-
-    buf[16] = '\0';
-    for (i = 16; i > 0; i--) {
-        buf[i - 1] = digits[v & 0xF];
-        v >>= 4;
-    }
-    kser_write(buf);
-}
-
-static void puts_dec(uint64_t v)
-{
-    char buf[21];
-    int i = 20;
-
-    buf[i] = '\0';
-    if (!v)
-        buf[--i] = '0';
-    while (v) {
-        buf[--i] = (char)('0' + (v % 10));
-        v /= 10;
-    }
-    kser_write(&buf[i]);
+    kprintf("0x%llx", (unsigned long long)v);
 }
 
 void kmain(uint64_t handoff_phys)
 {
-    const volatile velox_handoff_t *h =
-        (const volatile velox_handoff_t *)(uintptr_t)handoff_phys;
+    /* the handoff page is immutable from here on (the preloader is
+     * gone), so a plain pointer is honest; no volatile needed */
+    const velox_handoff_t *h =
+        (const velox_handoff_t *)(uintptr_t)handoff_phys;
 
-    kser_init();
-
-    kser_write("\n==============================================\n");
-    kser_write(" VELOX KERNEL 1.0-M1\n");
-    kser_write(" flat binary @ 0x400000 - no firmware in sight\n");
-    kser_write("==============================================\n");
+    kcon_init();
+    /* exception handlers first: from here on every fault prints a
+     * diagnostic instead of triple-faulting into silence (the lesson
+     * of the first real-hardware USB run) */
+    kexc_init();
+    /* IDT gate for the PIT tick (inert while IF=0 and IRQ0 is masked
+     * - the shell's `tick <hz>` is what brings it alive; ktick.h) */
+    ktick_init();
+    kprintf("\n==============================================\n");
+    kprintf(" VELOX KERNEL 1.0-M2\n");
+    kprintf(" flat binary @ 0x400000 - no firmware in sight\n");
+    kprintf("==============================================\n");
 
     if (!h || h->magic != VELOX_HANDOFF_MAGIC ||
-        h->version != VELOX_HANDOFF_VERSION) {
-        kser_write("handoff: BAD magic/version - cannot continue\n");
+        (h->version != 1 && h->version != 2)) {
+        kprintf("handoff: BAD magic/version - cannot continue\n");
         goto halt;
     }
 
-    kser_write("handoff: OK (VLXH v");
-    puts_dec(h->version);
-    kser_write(")\n");
-    kser_write("  memmap    ");
-    puts_dec(h->memmap_desc_count);
-    kser_write(" descriptors x ");
-    puts_dec(h->memmap_desc_size);
-    kser_write(" bytes\n");
-    kser_write("  tsc       ");
-    puts_dec(h->tsc_hz / 1000000);
-    kser_write(" MHz\n");
+    kprintf("handoff: OK (VLXH v%llu%s)\n",
+            (unsigned long long)h->version,
+            h->version == 1 ? ", v1: no fb masks" : "");
+    kprintf("  memmap    %llu descriptors x %llu bytes\n",
+            (unsigned long long)h->memmap_desc_count,
+            (unsigned long long)h->memmap_desc_size);
+    kprintf("  tsc       %llu MHz\n",
+            (unsigned long long)(h->tsc_hz / 1000000));
     if (h->fb_phys) {
-        kser_write("  fb        0x");
+        kprintf("  fb        ");
         puts_hex(h->fb_phys);
-        kser_write(" ");
-        puts_dec(h->fb_width);
-        kser_write("x");
-        puts_dec(h->fb_height);
-        kser_write(" stride ");
-        puts_dec(h->fb_stride);
-        kser_write(" fmt ");
-        puts_dec(h->fb_pixfmt);
-        kser_write("\n");
+        kprintf(" %ux%u stride %u fmt %u\n",
+                (unsigned)h->fb_width, (unsigned)h->fb_height,
+                (unsigned)h->fb_stride, (unsigned)h->fb_pixfmt);
     } else {
-        kser_write("  fb        none (serial-only)\n");
+        kprintf("  fb        none (serial-only)\n");
     }
-    kser_write("  kernel    ");
-    puts_dec(h->kernel_size);
-    kser_write(" bytes @ 0x");
+    kprintf("  kernel    %llu bytes @ ",
+            (unsigned long long)h->kernel_size);
     puts_hex(h->kernel_phys);
-    kser_write("\n");
+    kprintf("\n  firmware  ");
     {
-        /* copy the vendor string out of the volatile handoff page
-         * first: one read, and kser_write gets a plain const char * */
+        /* copy the vendor string out of the handoff page first: one
+         * read, and kprintf gets a plain const char * */
         char fw[64];
         unsigned i;
 
         for (i = 0; i < sizeof(fw) - 1 && h->fw_vendor[i]; i++)
             fw[i] = h->fw_vendor[i];
         fw[i] = '\0';
-        kser_write("  firmware  ");
-        kser_write(fw);
+        kprintf("%s (rev 0x%08x)\n", fw, h->fw_revision);
     }
-    kser_write(" (rev 0x");
-    puts_hex(h->fw_revision);
-    kser_write(")\n");
 
-    /* the memory map is the kernel's future PMM input: spot-check it
-     * the way the kernel will consume it (descriptor-stride walk;
-     * Type is the first field of EFI_MEMORY_DESCRIPTOR). First verify
-     * the array really fits the handoff region before walking it. */
+    /* the memory map is the PMM input: spot-check it the way kpmm
+     * consumes it before trusting it. First verify the array really
+     * fits the handoff region, then walk it. */
     if (h->memmap_desc_count > VELOX_HANDOFF_MEMMAP_MAX ||
-        h->memmap_desc_size < 16 ||
+        h->memmap_desc_size < sizeof(kmem_desc_t) ||
         sizeof(*h) + h->memmap_desc_count * h->memmap_desc_size >
             VELOX_HANDOFF_PAGES * 4096ull) {
-        kser_write("handoff: memmap does not fit the region - stopping\n");
+        kprintf("handoff: memmap does not fit the region - stopping\n");
         goto halt;
     }
-    {
-        const uint8_t *mm =
-            (const uint8_t *)(uintptr_t)handoff_phys + sizeof(*h);
-        uint64_t left = h->memmap_desc_count;
-        uint64_t conv = 0;
 
-        while (left--) {
-            if (mm[0] == 7 /* EfiConventionalMemory */)
-                conv++;
-            mm += h->memmap_desc_size;
-        }
-        kser_write("  memmap    ");
-        puts_dec(conv);
-        kser_write(" conventional descriptors\n");
+    /* --- PMM, then the kernel's own paging -------------------------- */
+    ktime_init(h->tsc_hz);
+    kpmm_init(h);
+    if (!kmmu_init(h)) {
+        kprintf("kmmu: page-table setup failed - halting\n");
+        goto halt;
+    }
+    kprintf("mmu:   own page tables live (identity, CR3 switched)\n");
+
+    /* --- framebuffer console (no-op when serial-only) --------------- */
+    if (kcon_gfx(h)) {
+        kprintf("gfx:   framebuffer console %ux%u\n",
+                (unsigned)kgfx_width(), (unsigned)kgfx_height());
+        kgfx_set_cursor_hook(khid_cursor_hook);
+    } else
+        kprintf("gfx:   serial-only\n");
+
+    kprintf("pmm:   %llu/%llu pages free\n",
+            (unsigned long long)kpmm_free_count(),
+            (unsigned long long)kpmm_total_count());
+
+    /* --- one PCI sweep so the boot log shows what was found --------- */
+    {
+        int n = pci_scan();
+
+        kprintf("pci:   %d device(s) enumerated\n", n);
     }
 
-    kser_write("\nM1: the kernel owns the machine - halting.\n");
-    kser_write("power-cycle to return to Velox.\n");
+    kprintf("\nM2.1: kernel owns the machine - shell online.\n");
+    kcon_write("velox> ");
+    kshell_run(h);
+    /* not reached */
 
 halt:
     for (;;) {

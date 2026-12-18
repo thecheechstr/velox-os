@@ -38,7 +38,7 @@
  */
 
 #define VELOX_HANDOFF_MAGIC   0x564C5848u   /* "VLXH" */
-#define VELOX_HANDOFF_VERSION 1u
+#define VELOX_HANDOFF_VERSION 2u
 
 /* The handoff region is 16 pages (64 KiB) and ends exactly where the
  * kernel window begins: header first, then the verbatim memory map.
@@ -87,7 +87,24 @@ typedef struct {
     uint64_t kernel_phys;
     uint64_t kernel_size;
 
-    uint64_t reserved[8];      /* padding: both sides share this header */
+    /* v2: the active mode's colour masks, so a PixelBitMask framebuffer
+     * (EFI_GFX_PIXEL 2) can be decoded without firmware. Zero when the
+     * format is RGBX/BGRX or no framebuffer exists; a v1 handoff also
+     * reads as zeros here - the kernel then falls back to BGRX.
+     *
+     * The struct size is pinned across versions (the masks occupy what
+     * was v1's reserved[0..3]): a v1 preloader zeroes the whole header,
+     * the memmap still follows at the same offset, and an old kernel
+     * reading a v2 handoff finds the same layout. The real-machine
+     * boot path depends on this - the USB stick's preloader is frozen
+     * at v1 (backup boot, contents off-limits) and delivers a v2
+     * kernel over serial. */
+    uint32_t fb_red_mask;
+    uint32_t fb_green_mask;
+    uint32_t fb_blue_mask;
+    uint32_t _pad;
+
+    uint64_t reserved[6];      /* padding: both sides share this header */
 } velox_handoff_t;
 
 /* Preloader side: fill + publish the handoff, then E82S + jump.
